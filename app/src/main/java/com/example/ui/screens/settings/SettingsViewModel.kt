@@ -5,8 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.backup.EncryptedBackupManager
+import com.example.data.intelligence.DeviceAiCapabilityInspector
 import com.example.data.preferences.SettingsPreferences
+import com.example.domain.intelligence.CloudAIProvider
+import com.example.domain.model.AiProviderMode
 import com.example.domain.model.Category
+import com.example.domain.model.DeviceAiCapabilityReport
 import com.example.domain.model.IntegrityReport
 import com.example.domain.model.ProcessingJob
 import com.example.domain.model.StorageStats
@@ -27,6 +31,11 @@ data class SettingsUiState(
     val jobs: List<ProcessingJob> = emptyList(),
     val themePreference: ThemePreference = ThemePreference.SYSTEM,
     val autoExtractEnabled: Boolean = true,
+    val autoAnalyzeAiEnabled: Boolean = true,
+    val aiProviderMode: AiProviderMode = AiProviderMode.LOCAL_ONLY,
+    val deviceAiReport: DeviceAiCapabilityReport? = null,
+    val cloudAiAvailable: Boolean = false,
+    val cloudAiStatusNote: String = "No secure cloud backend connected in this build.",
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val integrityReport: IntegrityReport? = null
@@ -36,12 +45,15 @@ class SettingsViewModel(
     private val repository: DocumentRepository,
     private val backupManager: EncryptedBackupManager,
     private val preferences: SettingsPreferences,
-    private val processingManager: ProcessingManager
+    private val processingManager: ProcessingManager,
+    private val capabilityInspector: DeviceAiCapabilityInspector? = null,
+    private val cloudAIProvider: CloudAIProvider? = null
 ) : ViewModel() {
 
     private val isBusy = MutableStateFlow(false)
     private val statusMessage = MutableStateFlow<String?>(null)
     private val integrityReport = MutableStateFlow<IntegrityReport?>(null)
+    private val cachedAiReport = capabilityInspector?.inspect()
 
     val uiState: StateFlow<SettingsUiState> = combine(
         combine(
@@ -53,16 +65,26 @@ class SettingsViewModel(
         ) { stats, cats, jobs, theme, autoExtract ->
             SettingsCore(stats, cats, jobs, theme, autoExtract)
         },
+        combine(
+            preferences.autoAnalyzeAiEnabled,
+            preferences.aiProviderMode
+        ) { autoAi, mode -> autoAi to mode },
         isBusy,
         statusMessage,
         integrityReport
-    ) { core, busy, msg, report ->
+    ) { core, aiPrefs, busy, msg, report ->
         SettingsUiState(
             stats = core.stats,
             categories = core.categories,
             jobs = core.jobs,
             themePreference = core.themePreference,
             autoExtractEnabled = core.autoExtractEnabled,
+            autoAnalyzeAiEnabled = aiPrefs.first,
+            aiProviderMode = aiPrefs.second,
+            deviceAiReport = cachedAiReport,
+            cloudAiAvailable = cloudAIProvider?.isAvailable == true,
+            cloudAiStatusNote = cloudAIProvider?.unavailableReason
+                ?: "No secure cloud backend connected in this build.",
             isBusy = busy,
             statusMessage = msg,
             integrityReport = report
@@ -70,7 +92,7 @@ class SettingsViewModel(
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = SettingsUiState()
+        initialValue = SettingsUiState(deviceAiReport = cachedAiReport)
     )
 
     private data class SettingsCore(
@@ -87,6 +109,14 @@ class SettingsViewModel(
 
     fun setAutoExtractEnabled(enabled: Boolean) {
         viewModelScope.launch { preferences.setAutoExtractEnabled(enabled) }
+    }
+
+    fun setAutoAnalyzeAiEnabled(enabled: Boolean) {
+        viewModelScope.launch { preferences.setAutoAnalyzeAiEnabled(enabled) }
+    }
+
+    fun setAiProviderMode(mode: AiProviderMode) {
+        viewModelScope.launch { preferences.setAiProviderMode(mode) }
     }
 
     fun verifyIntegrity() {
@@ -176,11 +206,15 @@ class SettingsViewModel(
         private val repository: DocumentRepository,
         private val backupManager: EncryptedBackupManager,
         private val preferences: SettingsPreferences,
-        private val processingManager: ProcessingManager
+        private val processingManager: ProcessingManager,
+        private val capabilityInspector: DeviceAiCapabilityInspector? = null,
+        private val cloudAIProvider: CloudAIProvider? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return SettingsViewModel(repository, backupManager, preferences, processingManager) as T
+            return SettingsViewModel(
+                repository, backupManager, preferences, processingManager, capabilityInspector, cloudAIProvider
+            ) as T
         }
     }
 }

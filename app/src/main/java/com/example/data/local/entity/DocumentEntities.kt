@@ -15,7 +15,8 @@ data class CategoryEntity(
     @PrimaryKey val id: String,
     val name: String,
     @ColumnInfo(name = "color_key") val colorKey: String,
-    @ColumnInfo(name = "is_system") val isSystem: Boolean = false
+    @ColumnInfo(name = "is_system") val isSystem: Boolean = false,
+    @ColumnInfo(name = "created_at") val createdAt: Long = 0L
 )
 
 @Entity(

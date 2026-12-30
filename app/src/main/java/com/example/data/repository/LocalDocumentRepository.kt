@@ -1,21 +1,35 @@
 package com.example.data.repository
 
+import android.content.Context
+import com.example.data.intelligence.DocumentIntelligenceCoordinator
 import com.example.data.local.DocVaultDatabase
 import com.example.data.local.dao.CategoryDao
 import com.example.data.local.dao.DocumentDao
+import com.example.data.local.dao.DocumentIntelligenceDao
+import com.example.data.local.dao.DocumentKeywordDao
 import com.example.data.local.dao.DocumentMetadataDao
 import com.example.data.local.dao.DocumentPageDao
+import com.example.data.local.dao.ExtractedFieldDao
 import com.example.data.local.dao.ProcessingJobDao
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.DocumentEntity
+import com.example.data.local.entity.DocumentIntelligenceEntity
 import com.example.data.local.entity.DocumentMetadataEntity
 import com.example.data.local.entity.DocumentPageEntity
+import com.example.data.local.entity.ExtractedFieldEntity
 import com.example.data.local.toDomain
 import com.example.data.preferences.SettingsPreferences
+import com.example.data.processing.DocumentIntelligenceWorker
+import com.example.domain.intelligence.CloudConsentPayload
+import com.example.domain.model.AiAnalysisStatus
 import com.example.domain.model.Category
 import com.example.domain.model.Document
 import com.example.domain.model.DocumentDetail
+import com.example.domain.model.DocumentIntelligenceBundle
+import com.example.domain.model.DocumentKind
 import com.example.domain.model.ExtractionStatus
+import com.example.domain.model.FieldExtractionMethod
+import com.example.domain.model.FieldVerificationStatus
 import com.example.domain.model.ImportRequest
 import com.example.domain.model.IntegrityReport
 import com.example.domain.model.ProcessingJob
@@ -42,11 +56,16 @@ import java.util.Calendar
 import java.util.UUID
 
 class LocalDocumentRepository(
+    private val context: Context,
     private val categoryDao: CategoryDao,
     private val documentDao: DocumentDao,
     private val pageDao: DocumentPageDao,
     private val metadataDao: DocumentMetadataDao,
     private val jobDao: ProcessingJobDao,
+    private val intelligenceDao: DocumentIntelligenceDao,
+    private val extractedFieldDao: ExtractedFieldDao,
+    private val keywordDao: DocumentKeywordDao,
+    private val intelligenceCoordinator: DocumentIntelligenceCoordinator,
     private val storageManager: FileStorageManager,
     private val searchEngine: DocumentSearchEngine,
     private val processingManager: ProcessingManager,
@@ -87,7 +106,7 @@ class LocalDocumentRepository(
     }
 
     override fun observeDocumentDetail(documentId: String): Flow<DocumentDetail?> {
-        return combine(
+        val coreFlow = combine(
             documentDao.observeById(documentId),
             pageDao.observeByDocumentId(documentId),
             metadataDao.observeByDocumentId(documentId),
@@ -101,6 +120,20 @@ class LocalDocumentRepository(
                     latestJob = jobRow?.toDomain()
                 )
             }
+        }
+        val intelligenceFlow = combine(
+            intelligenceDao.observeByDocumentId(documentId),
+            extractedFieldDao.observeByDocumentId(documentId),
+            keywordDao.observeByDocumentId(documentId)
+        ) { intel, fields, keywords ->
+            DocumentIntelligenceBundle(
+                intelligence = intel?.toDomain(),
+                fields = fields.map { it.toDomain() },
+                keywords = keywords.map { it.keyword }
+            )
+        }
+        return combine(coreFlow, intelligenceFlow) { detail, intelBundle ->
+            detail?.copy(intelligenceBundle = intelBundle)
         }
     }
 
@@ -182,6 +215,7 @@ class LocalDocumentRepository(
                     importedCount++
 
                     if (autoExtract) {
+                        intelligenceCoordinator.markWaiting(documentId)
                         processingManager.enqueueExtraction(documentId, cleanTitle, batchId = batchId)
                     }
                 } catch (_: Throwable) {
@@ -271,6 +305,154 @@ class LocalDocumentRepository(
         documentDao.deleteById(documentId)
         storageManager.deleteDocumentDirectory(doc.id)
     }
+
+    override suspend fun saveGeneratedTitle(
+        documentId: String,
+        newTitle: String,
+        applyAsDisplayTitle: Boolean
+    ) = withContext(Dispatchers.IO) {
+        val trimmed = newTitle.trim()
+        if (trimmed.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
+        val existing = intelligenceDao.getByDocumentId(documentId)
+        val updated = (existing ?: DocumentIntelligenceEntity(
+            id = DocumentIntelligenceCoordinator.intelId(documentId),
+            documentId = documentId,
+            documentType = DocumentKind.OTHER.name,
+            processingStatus = AiAnalysisStatus.COMPLETED.name,
+            createdAt = now,
+            updatedAt = now
+        )).copy(
+            generatedTitle = trimmed,
+            generatedTitleUserEdited = true,
+            updatedAt = now
+        )
+        intelligenceDao.upsert(updated)
+        if (applyAsDisplayTitle) {
+            val doc = documentDao.getById(documentId)
+            if (doc != null) {
+                documentDao.updateTitleAndCategory(doc.id, trimmed, doc.categoryId, now)
+            }
+        }
+    }
+
+    override suspend fun updateIntelligenceType(documentId: String, kind: DocumentKind) =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val existing = intelligenceDao.getByDocumentId(documentId)
+            intelligenceDao.upsert(
+                (existing ?: DocumentIntelligenceEntity(
+                    id = DocumentIntelligenceCoordinator.intelId(documentId),
+                    documentId = documentId,
+                    documentType = kind.name,
+                    createdAt = now,
+                    updatedAt = now
+                )).copy(
+                    documentType = kind.name,
+                    documentTypeUserEdited = true,
+                    updatedAt = now
+                )
+            )
+            // Re-run local extraction using the user-selected document type schema
+            // (all USER_VERIFIED / USER_EDITED fields remain strictly protected!)
+            intelligenceCoordinator.analyzeDocument(
+                documentId = documentId,
+                forcedKindOverride = kind
+            )
+            Unit
+        }
+
+    override suspend fun updateIntelligenceCategory(documentId: String, categoryId: String) =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val existing = intelligenceDao.getByDocumentId(documentId)
+            intelligenceDao.upsert(
+                (existing ?: DocumentIntelligenceEntity(
+                    id = DocumentIntelligenceCoordinator.intelId(documentId),
+                    documentId = documentId,
+                    documentType = DocumentKind.OTHER.name,
+                    createdAt = now,
+                    updatedAt = now
+                )).copy(
+                    categoryId = categoryId,
+                    categoryUserEdited = true,
+                    updatedAt = now
+                )
+            )
+            val doc = documentDao.getById(documentId)
+            if (doc != null && categoryDao.getById(categoryId) != null) {
+                documentDao.updateTitleAndCategory(doc.id, doc.title, categoryId, now)
+            }
+        }
+
+    override suspend fun updateExtractedField(
+        documentId: String,
+        fieldName: String,
+        fieldLabel: String,
+        newValue: String?
+    ) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val existing = extractedFieldDao.getField(documentId, fieldName)
+        val cleanValue = newValue?.trim()?.ifBlank { null }
+        extractedFieldDao.upsert(
+            ExtractedFieldEntity(
+                id = existing?.id ?: 0L,
+                documentId = documentId,
+                fieldName = fieldName,
+                fieldLabel = existing?.fieldLabel ?: fieldLabel,
+                fieldValue = cleanValue,
+                sourcePage = existing?.sourcePage,
+                supportingText = existing?.supportingText,
+                confidence = if (cleanValue != null) 1.0f else null,
+                verificationStatus = FieldVerificationStatus.USER_EDITED.name,
+                extractionMethod = FieldExtractionMethod.USER_MANUAL.name,
+                hasConflict = false,
+                conflictCandidates = null,
+                updatedAt = now
+            )
+        )
+        recomputeReviewStatusIfResolved(documentId, now)
+    }
+
+    override suspend fun verifyExtractedField(documentId: String, fieldName: String) =
+        withContext(Dispatchers.IO) {
+            val existing = extractedFieldDao.getField(documentId, fieldName) ?: return@withContext
+            val now = System.currentTimeMillis()
+            extractedFieldDao.upsert(
+                existing.copy(
+                    verificationStatus = FieldVerificationStatus.USER_VERIFIED.name,
+                    confidence = 1.0f,
+                    hasConflict = false,
+                    conflictCandidates = null,
+                    updatedAt = now
+                )
+            )
+            recomputeReviewStatusIfResolved(documentId, now)
+        }
+
+    private suspend fun recomputeReviewStatusIfResolved(documentId: String, now: Long) {
+        val intel = intelligenceDao.getByDocumentId(documentId) ?: return
+        if (intel.processingStatus != AiAnalysisStatus.NEEDS_REVIEW.name) return
+        val remainingConflicts = extractedFieldDao.getByDocumentId(documentId).any { it.hasConflict }
+        if (!remainingConflicts && intel.documentType != DocumentKind.OTHER.name) {
+            intelligenceDao.upsert(
+                intel.copy(
+                    processingStatus = AiAnalysisStatus.COMPLETED.name,
+                    conflictNotes = null,
+                    updatedAt = now
+                )
+            )
+        }
+    }
+
+    override suspend fun reAnalyzeDocument(documentId: String, preferCloudWithConsent: Boolean) =
+        withContext(Dispatchers.IO) {
+            intelligenceCoordinator.markWaiting(documentId)
+            DocumentIntelligenceWorker.enqueue(context, documentId, preferCloudWithConsent)
+        }
+
+    override suspend fun buildCloudConsentPreview(documentId: String): CloudConsentPayload? =
+        intelligenceCoordinator.buildCloudConsentPreview(documentId)
 
     override suspend fun addCategory(name: String, colorKey: String): Result<Category> =
         withContext(Dispatchers.IO) {

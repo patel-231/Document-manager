@@ -15,6 +15,7 @@ import com.example.domain.model.ExtractionStatus
 import com.example.domain.model.JobStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 
 /**
@@ -367,6 +368,31 @@ class DocumentProcessingWorker(
                         pageCount = finalPageCount,
                         updatedAt = doneNow
                     )
+
+                    val shouldAutoAnalyze = runCatching {
+                        container.settingsPreferences.autoAnalyzeAiEnabled.first()
+                    }.getOrDefault(true)
+                    if (finalStatus != ExtractionStatus.FAILED && shouldAutoAnalyze && !isStopped) {
+                        updateNotificationThrottled(
+                            force = true,
+                            activeTitle = doc.title,
+                            docNumber = currentIndex,
+                            totalDocs = sessionTotalDocs,
+                            currentPage = finalPageCount,
+                            totalPages = finalPageCount,
+                            overallPercent = ((((currentIndex - 1) + 0.96f) / sessionTotalDocs.coerceAtLeast(1)) * 100).toInt(),
+                            completedCount = sessionCompleted
+                        )
+                        val aiMode = runCatching {
+                            container.settingsPreferences.aiProviderMode.first()
+                        }.getOrDefault(com.example.domain.model.AiProviderMode.LOCAL_ONLY)
+                        runCatching {
+                            container.intelligenceCoordinator.analyzeDocument(
+                                documentId = doc.id,
+                                mode = aiMode
+                            )
+                        }
+                    }
 
                     if (finalStatus == ExtractionStatus.FAILED) {
                         jobDao.upsert(

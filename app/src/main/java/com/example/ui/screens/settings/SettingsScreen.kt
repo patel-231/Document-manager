@@ -415,6 +415,114 @@ fun SettingsScreen(
                 }
             }
 
+            // Phase 3A Document Intelligence (AI) Controls & Device Compatibility
+            item {
+                SettingsCard(title = "Document Intelligence (AI)") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-analyze after extraction",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Classify document type, generate titles, extract key fields, keywords & summaries locally.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Switch(
+                            checked = state.autoAnalyzeAiEnabled,
+                            onCheckedChange = viewModel::setAutoAnalyzeAiEnabled,
+                            modifier = Modifier.testTag("settings_auto_analyze_ai_switch")
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "AI provider mode",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        com.example.domain.model.AiProviderMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = state.aiProviderMode == mode,
+                                onClick = { viewModel.setAiProviderMode(mode) },
+                                label = { Text(mode.label) },
+                                modifier = Modifier.testTag("settings_ai_mode_${mode.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = if (state.cloudAiAvailable) {
+                            state.aiProviderMode.description
+                        } else {
+                            "${state.aiProviderMode.description} Cloud status: ${state.cloudAiStatusNote}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    state.deviceAiReport?.let { report ->
+                        Spacer(modifier = Modifier.height(12.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text(
+                            text = "On-device model compatibility (${String.format(Locale.US, "%.1f", report.totalRamGb)} GB RAM · API ${report.androidApiLevel})",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Spacer(modifier = Modifier.height(6.dp))
+                        report.options.forEach { opt ->
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 3.dp)
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = opt.name,
+                                            style = MaterialTheme.typography.labelLarge,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = opt.downloadSizeLabel,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    Text(
+                                        text = "${opt.statusLabel} · ${opt.languageSupport}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (opt.isActiveDefault) {
+                                            MaterialTheme.colorScheme.tertiary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Categories
             item {
                 SettingsCard(

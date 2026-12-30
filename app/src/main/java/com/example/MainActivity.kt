@@ -400,7 +400,9 @@ private fun DocVaultRoot(
                                     repository = container.documentRepository,
                                     backupManager = container.backupManager,
                                     preferences = container.settingsPreferences,
-                                    processingManager = container.processingManager
+                                    processingManager = container.processingManager,
+                                    capabilityInspector = container.deviceAiCapabilityInspector,
+                                    cloudAIProvider = container.cloudAIProvider
                                 )
                             )
                             SettingsScreen(
@@ -447,7 +449,8 @@ private fun DocVaultRoot(
                                 factory = DocumentViewerViewModel.Factory(
                                     documentId = docId,
                                     repository = container.documentRepository,
-                                    storageManager = container.fileStorageManager
+                                    storageManager = container.fileStorageManager,
+                                    cloudAIProvider = container.cloudAIProvider
                                 )
                             )
                             DocumentViewerScreen(

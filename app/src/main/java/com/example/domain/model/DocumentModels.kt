@@ -183,7 +183,8 @@ data class DocumentDetail(
     val document: Document,
     val pages: List<DocumentPage>,
     val metadata: DocumentMetadata?,
-    val latestJob: ProcessingJob?
+    val latestJob: ProcessingJob?,
+    val intelligenceBundle: DocumentIntelligenceBundle = DocumentIntelligenceBundle()
 )
 
 data class UploadProgress(

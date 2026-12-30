@@ -7,14 +7,20 @@ import androidx.room.RoomDatabase
 import androidx.sqlite.db.SupportSQLiteDatabase
 import com.example.data.local.dao.CategoryDao
 import com.example.data.local.dao.DocumentDao
+import com.example.data.local.dao.DocumentIntelligenceDao
+import com.example.data.local.dao.DocumentKeywordDao
 import com.example.data.local.dao.DocumentMetadataDao
 import com.example.data.local.dao.DocumentPageDao
+import com.example.data.local.dao.ExtractedFieldDao
 import com.example.data.local.dao.ProcessingJobDao
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.DocumentEntity
+import com.example.data.local.entity.DocumentIntelligenceEntity
+import com.example.data.local.entity.DocumentKeywordEntity
 import com.example.data.local.entity.DocumentMetadataEntity
 import com.example.data.local.entity.DocumentPageEntity
 import com.example.data.local.entity.DocumentPageFtsEntity
+import com.example.data.local.entity.ExtractedFieldEntity
 import com.example.data.local.entity.ProcessingJobEntity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,9 +36,12 @@ import androidx.room.migration.Migration
         DocumentPageEntity::class,
         DocumentPageFtsEntity::class,
         DocumentMetadataEntity::class,
-        ProcessingJobEntity::class
+        ProcessingJobEntity::class,
+        DocumentIntelligenceEntity::class,
+        ExtractedFieldEntity::class,
+        DocumentKeywordEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class DocVaultDatabase : RoomDatabase() {
@@ -41,6 +50,9 @@ abstract class DocVaultDatabase : RoomDatabase() {
     abstract fun documentPageDao(): DocumentPageDao
     abstract fun documentMetadataDao(): DocumentMetadataDao
     abstract fun processingJobDao(): ProcessingJobDao
+    abstract fun documentIntelligenceDao(): DocumentIntelligenceDao
+    abstract fun extractedFieldDao(): ExtractedFieldDao
+    abstract fun documentKeywordDao(): DocumentKeywordDao
 
     companion object {
         const val DATABASE_NAME = "docvault_local.db"
@@ -74,8 +86,99 @@ abstract class DocVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE categories ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `document_intelligence` (
+                        `id` TEXT NOT NULL,
+                        `document_id` TEXT NOT NULL,
+                        `document_type` TEXT NOT NULL,
+                        `document_type_user_edited` INTEGER NOT NULL DEFAULT 0,
+                        `generated_title` TEXT,
+                        `generated_title_user_edited` INTEGER NOT NULL DEFAULT 0,
+                        `category_id` TEXT,
+                        `category_user_edited` INTEGER NOT NULL DEFAULT 0,
+                        `summary` TEXT NOT NULL DEFAULT '',
+                        `processing_status` TEXT NOT NULL DEFAULT 'WAITING',
+                        `overall_confidence` REAL,
+                        `detected_language` TEXT NOT NULL DEFAULT 'UNKNOWN',
+                        `conflict_notes` TEXT,
+                        `ai_provider` TEXT NOT NULL DEFAULT 'LOCAL_RULE_ENGINE',
+                        `model_version` TEXT NOT NULL DEFAULT 'phase3a-local-1.0',
+                        `error_message` TEXT,
+                        `created_at` INTEGER NOT NULL,
+                        `updated_at` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`),
+                        FOREIGN KEY(`document_id`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE,
+                        FOREIGN KEY(`category_id`) REFERENCES `categories`(`id`) ON UPDATE NO ACTION ON DELETE SET NULL
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_document_intelligence_document_id` ON `document_intelligence` (`document_id`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_document_intelligence_category_id` ON `document_intelligence` (`category_id`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_document_intelligence_processing_status` ON `document_intelligence` (`processing_status`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `extracted_fields` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `document_id` TEXT NOT NULL,
+                        `field_name` TEXT NOT NULL,
+                        `field_label` TEXT NOT NULL,
+                        `field_value` TEXT,
+                        `source_page` INTEGER,
+                        `supporting_text` TEXT,
+                        `confidence` REAL,
+                        `verification_status` TEXT NOT NULL DEFAULT 'AI_SUGGESTED',
+                        `extraction_method` TEXT NOT NULL DEFAULT 'LOCAL_PATTERN',
+                        `has_conflict` INTEGER NOT NULL DEFAULT 0,
+                        `conflict_candidates` TEXT,
+                        `updated_at` INTEGER NOT NULL,
+                        FOREIGN KEY(`document_id`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_extracted_fields_document_id` ON `extracted_fields` (`document_id`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_extracted_fields_document_id_field_name` ON `extracted_fields` (`document_id`, `field_name`)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_extracted_fields_verification_status` ON `extracted_fields` (`verification_status`)")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `document_keywords` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `document_id` TEXT NOT NULL,
+                        `keyword` TEXT NOT NULL,
+                        FOREIGN KEY(`document_id`) REFERENCES `documents`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_document_keywords_document_id` ON `document_keywords` (`document_id`)")
+                db.execSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_document_keywords_document_id_keyword` ON `document_keywords` (`document_id`, `keyword`)")
+
+                SYSTEM_CATEGORIES.forEach { cat ->
+                    db.execSQL(
+                        "INSERT OR IGNORE INTO categories (id, name, color_key, is_system, created_at) VALUES (?, ?, ?, ?, ?)",
+                        arrayOf<Any>(cat.id, cat.name, cat.colorKey, if (cat.isSystem) 1 else 0, cat.createdAt)
+                    )
+                }
+            }
+        }
+
         val SYSTEM_CATEGORIES = listOf(
             CategoryEntity(id = "cat_general", name = "General", colorKey = "slate", isSystem = true),
+            CategoryEntity(id = "cat_business", name = "Business", colorKey = "teal", isSystem = true),
+            CategoryEntity(id = "cat_personal", name = "Personal", colorKey = "indigo", isSystem = true),
+            CategoryEntity(id = "cat_finance", name = "Finance", colorKey = "sage", isSystem = true),
+            CategoryEntity(id = "cat_education", name = "Education", colorKey = "amber", isSystem = true),
+            CategoryEntity(id = "cat_property", name = "Property", colorKey = "brass", isSystem = true),
+            CategoryEntity(id = "cat_legal", name = "Legal", colorKey = "plum", isSystem = true),
+            CategoryEntity(id = "cat_government", name = "Government", colorKey = "slate", isSystem = true),
+            CategoryEntity(id = "cat_health", name = "Health", colorKey = "sage", isSystem = true),
+            CategoryEntity(id = "cat_travel", name = "Travel", colorKey = "teal", isSystem = true),
+            CategoryEntity(id = "cat_other", name = "Other", colorKey = "slate", isSystem = true),
+            // Legacy Phase 1/2 categories preserved so existing documents keep valid foreign keys
             CategoryEntity(id = "cat_invoice", name = "Invoice", colorKey = "teal", isSystem = true),
             CategoryEntity(id = "cat_agreement", name = "Agreement", colorKey = "brass", isSystem = true),
             CategoryEntity(id = "cat_utility", name = "Utility", colorKey = "sage", isSystem = true),
@@ -92,7 +195,7 @@ abstract class DocVaultDatabase : RoomDatabase() {
                 DocVaultDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

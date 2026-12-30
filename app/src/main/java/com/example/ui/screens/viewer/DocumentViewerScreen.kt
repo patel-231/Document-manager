@@ -106,8 +106,10 @@ fun DocumentViewerScreen(
     val context = LocalContext.current
 
     var selectedTab by remember { mutableIntStateOf(0) }
+    var targetPage by remember(initialPage) { mutableIntStateOf(initialPage.coerceAtLeast(1)) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var manualEditPage by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    var editingField by remember { mutableStateOf<com.example.domain.model.ExtractedField?>(null) }
 
     LaunchedEffect(state.deleted) {
         if (state.deleted) onBack()
@@ -237,7 +239,7 @@ fun DocumentViewerScreen(
                     0 -> OriginalDocumentTab(
                         detail = detail,
                         file = state.originalFile,
-                        initialPage = initialPage,
+                        initialPage = targetPage,
                         onOpenExtractedText = { selectedTab = 1 },
                         onOpenExternal = {
                             if (state.originalFile?.exists() == true) {
@@ -270,7 +272,18 @@ fun DocumentViewerScreen(
                         detail = detail,
                         categories = state.categories,
                         onSaveTitleAndCategory = viewModel::saveTitleAndCategory,
-                        onSaveNotes = viewModel::saveNotes
+                        onSaveNotes = viewModel::saveNotes,
+                        onSaveGeneratedTitle = viewModel::saveGeneratedTitle,
+                        onChangeDocumentType = viewModel::updateDocumentType,
+                        onChangeIntelligenceCategory = viewModel::updateIntelligenceCategory,
+                        onEditField = { editingField = it },
+                        onVerifyField = viewModel::verifyExtractedField,
+                        onJumpToSourcePage = { pageNum ->
+                            targetPage = pageNum
+                            selectedTab = 0
+                        },
+                        onRegenerateAi = viewModel::reAnalyzeLocal,
+                        onRequestCloudAi = viewModel::openCloudConsentPreview
                     )
                 }
             }
@@ -310,6 +323,27 @@ fun DocumentViewerScreen(
                 viewModel.saveManualPageText(pageNum, updated)
             },
             onDismiss = { manualEditPage = null }
+        )
+    }
+
+    editingField?.let { field ->
+        EditExtractedFieldDialog(
+            field = field,
+            onSave = { updated ->
+                editingField = null
+                viewModel.updateExtractedField(field.fieldName, field.fieldLabel, updated)
+            },
+            onDismiss = { editingField = null }
+        )
+    }
+
+    state.cloudConsentPayload?.let { payload ->
+        CloudConsentDialog(
+            payload = payload,
+            cloudAvailable = state.cloudAiAvailable,
+            unavailableReason = state.cloudAiUnavailableReason,
+            onApprove = viewModel::confirmCloudAnalysisOnce,
+            onDismiss = viewModel::dismissCloudConsent
         )
     }
 }
@@ -946,7 +980,15 @@ private fun DetailsTab(
     detail: DocumentDetail,
     categories: List<Category>,
     onSaveTitleAndCategory: (String, String) -> Unit,
-    onSaveNotes: (String) -> Unit
+    onSaveNotes: (String) -> Unit,
+    onSaveGeneratedTitle: (String, Boolean) -> Unit,
+    onChangeDocumentType: (com.example.domain.model.DocumentKind) -> Unit,
+    onChangeIntelligenceCategory: (String) -> Unit,
+    onEditField: (com.example.domain.model.ExtractedField) -> Unit,
+    onVerifyField: (String) -> Unit,
+    onJumpToSourcePage: (Int) -> Unit,
+    onRegenerateAi: () -> Unit,
+    onRequestCloudAi: () -> Unit
 ) {
     val doc = detail.document
     val meta = detail.metadata
@@ -966,6 +1008,22 @@ private fun DetailsTab(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
+            // Phase 3A Automatic AI Document Intelligence
+            item {
+                AiInsightsCard(
+                    detail = detail,
+                    categories = categories,
+                    onSaveGeneratedTitle = onSaveGeneratedTitle,
+                    onChangeDocumentType = onChangeDocumentType,
+                    onChangeCategory = onChangeIntelligenceCategory,
+                    onEditField = onEditField,
+                    onVerifyField = onVerifyField,
+                    onJumpToSourcePage = onJumpToSourcePage,
+                    onRegenerateLocal = onRegenerateAi,
+                    onRequestCloudAi = onRequestCloudAi
+                )
+            }
+
             // Edit Title & Category
             item {
                 DetailCard(title = "Record Info") {

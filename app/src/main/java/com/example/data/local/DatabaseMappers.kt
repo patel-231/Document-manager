@@ -112,3 +112,42 @@ fun ProcessingJobEntity.toDomain(): ProcessingJob = ProcessingJob(
     createdAt = createdAt,
     updatedAt = updatedAt
 )
+
+fun com.example.data.local.entity.DocumentIntelligenceEntity.toDomain(): com.example.domain.model.DocumentIntelligence =
+    com.example.domain.model.DocumentIntelligence(
+        id = id,
+        documentId = documentId,
+        documentType = com.example.domain.model.DocumentKind.fromStored(documentType),
+        documentTypeUserEdited = documentTypeUserEdited,
+        generatedTitle = generatedTitle,
+        generatedTitleUserEdited = generatedTitleUserEdited,
+        categoryId = categoryId,
+        categoryUserEdited = categoryUserEdited,
+        summary = summary,
+        processingStatus = com.example.domain.model.AiAnalysisStatus.fromStored(processingStatus),
+        overallConfidence = overallConfidence,
+        detectedLanguage = com.example.domain.model.DetectedLanguage.fromStored(detectedLanguage),
+        conflictNotes = conflictNotes,
+        aiProvider = aiProvider,
+        modelVersion = modelVersion,
+        errorMessage = errorMessage,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+
+fun com.example.data.local.entity.ExtractedFieldEntity.toDomain(): com.example.domain.model.ExtractedField =
+    com.example.domain.model.ExtractedField(
+        id = id,
+        documentId = documentId,
+        fieldName = fieldName,
+        fieldLabel = fieldLabel,
+        fieldValue = fieldValue,
+        sourcePage = sourcePage,
+        supportingText = supportingText,
+        confidence = confidence,
+        verificationStatus = com.example.domain.model.FieldVerificationStatus.fromStored(verificationStatus),
+        extractionMethod = com.example.domain.model.FieldExtractionMethod.fromStored(extractionMethod),
+        hasConflict = hasConflict,
+        conflictCandidates = conflictCandidates,
+        updatedAt = updatedAt
+    )

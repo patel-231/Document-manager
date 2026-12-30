@@ -4,6 +4,8 @@ import android.content.Context
 import com.example.data.backup.EncryptedBackupManager
 import com.example.data.extraction.LocalDocumentTextExtractor
 import com.example.data.extraction.MlKitOcrEngine
+import com.example.data.intelligence.DeviceAiCapabilityInspector
+import com.example.data.intelligence.DocumentIntelligenceCoordinator
 import com.example.data.local.DocVaultDatabase
 import com.example.data.preferences.SettingsPreferences
 import com.example.data.processing.LocalProcessingManager
@@ -13,13 +15,18 @@ import com.example.data.storage.InternalFileStorageManager
 import com.example.domain.extraction.DocumentMetadataAnalyzer
 import com.example.domain.extraction.DocumentTextExtractor
 import com.example.domain.extraction.RuleBasedMetadataAnalyzer
+import com.example.domain.intelligence.AIProviderManager
+import com.example.domain.intelligence.CloudAIProvider
+import com.example.domain.intelligence.LocalAIProvider
+import com.example.domain.intelligence.RuleBasedLocalAIProvider
+import com.example.domain.intelligence.UnconfiguredCloudAIProvider
 import com.example.domain.processing.ProcessingManager
 import com.example.domain.repository.DocumentRepository
 import com.example.domain.search.DocumentSearchEngine
 import com.example.domain.storage.FileStorageManager
 
 /**
- * Manual dependency container keeping all dependencies strictly local and offline.
+ * Manual dependency container keeping all dependencies strictly local and offline by default.
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -31,6 +38,30 @@ class AppContainer(context: Context) {
     val ocrEngine: MlKitOcrEngine by lazy { MlKitOcrEngine() }
     val textExtractor: DocumentTextExtractor by lazy {
         LocalDocumentTextExtractor(ocrEngine = ocrEngine)
+    }
+
+    val localAIProvider: LocalAIProvider by lazy { RuleBasedLocalAIProvider() }
+    val cloudAIProvider: CloudAIProvider by lazy { UnconfiguredCloudAIProvider() }
+    val aiProviderManager: AIProviderManager by lazy {
+        AIProviderManager(
+            localProvider = localAIProvider,
+            cloudProvider = cloudAIProvider
+        )
+    }
+    val deviceAiCapabilityInspector: DeviceAiCapabilityInspector by lazy {
+        DeviceAiCapabilityInspector(appContext)
+    }
+    val intelligenceCoordinator: DocumentIntelligenceCoordinator by lazy {
+        DocumentIntelligenceCoordinator(
+            categoryDao = database.categoryDao(),
+            documentDao = database.documentDao(),
+            pageDao = database.documentPageDao(),
+            metadataDao = database.documentMetadataDao(),
+            intelligenceDao = database.documentIntelligenceDao(),
+            extractedFieldDao = database.extractedFieldDao(),
+            keywordDao = database.documentKeywordDao(),
+            providerManager = aiProviderManager
+        )
     }
 
     val searchEngine: DocumentSearchEngine by lazy {
@@ -62,11 +93,16 @@ class AppContainer(context: Context) {
 
     val documentRepository: DocumentRepository by lazy {
         LocalDocumentRepository(
+            context = appContext,
             categoryDao = database.categoryDao(),
             documentDao = database.documentDao(),
             pageDao = database.documentPageDao(),
             metadataDao = database.documentMetadataDao(),
             jobDao = database.processingJobDao(),
+            intelligenceDao = database.documentIntelligenceDao(),
+            extractedFieldDao = database.extractedFieldDao(),
+            keywordDao = database.documentKeywordDao(),
+            intelligenceCoordinator = intelligenceCoordinator,
             storageManager = fileStorageManager,
             searchEngine = searchEngine,
             processingManager = processingManager,
