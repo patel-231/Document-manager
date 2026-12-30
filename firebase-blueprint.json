@@ -1,0 +1,122 @@
+{
+  "entities": {
+    "CloudDocumentRecord": {
+      "title": "CloudDocumentRecord",
+      "description": "Structured multimodal AI intelligence metadata synced per user (never stores original PDF/image bytes).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase Auth UID" },
+        "localDocumentId": { "type": "string", "description": "Device-local Room document UUID" },
+        "contentType": { "type": "string", "description": "Multimodal content classification (e.g. SKY_PHOTO, CLOCK_PHOTO, DOCUMENT)" },
+        "documentType": { "type": "string", "description": "DocumentKind enum name when applicable" },
+        "title": { "type": "string", "description": "Meaningful AI-generated or user-edited title" },
+        "mainSubject": { "type": "string", "description": "Primary visual or textual subject" },
+        "description": { "type": "string", "description": "Grounded visual/textual description" },
+        "category": { "type": "string", "description": "User/business category label" },
+        "keywords": { "type": "array", "description": "Bounded list (max 20) of validated keywords" },
+        "processingStatus": { "type": "string", "description": "AiAnalysisStatus enum name" },
+        "detectedLanguage": { "type": "string", "description": "DetectedLanguage enum name" },
+        "aiProvider": { "type": "string", "description": "Provider identifier (local or cloud Gemini)" },
+        "modelVersion": { "type": "string", "description": "Model version string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "localDocumentId", "contentType", "documentType", "title", "description", "category", "keywords", "processingStatus", "aiProvider", "modelVersion", "createdAt", "updatedAt"]
+    },
+    "CloudVisualAnalysis": {
+      "title": "CloudVisualAnalysis",
+      "description": "Page-level visual understanding results stored per document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localDocumentId": { "type": "string" },
+        "pageNumber": { "type": "integer" },
+        "mainSubject": { "type": "string" },
+        "visualDescription": { "type": "string" },
+        "detectedObjects": { "type": "array" },
+        "sceneType": { "type": "string" },
+        "confidence": { "type": "number" },
+        "modelVersion": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "localDocumentId", "pageNumber", "mainSubject", "visualDescription", "detectedObjects", "modelVersion", "createdAt"]
+    },
+    "CloudMetadataField": {
+      "title": "CloudMetadataField",
+      "description": "Structured extracted or user-verified metadata field for a document.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localDocumentId": { "type": "string" },
+        "fieldName": { "type": "string" },
+        "fieldLabel": { "type": "string" },
+        "fieldValue": { "type": "string" },
+        "sourcePage": { "type": "integer" },
+        "confidence": { "type": "number" },
+        "verificationStatus": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "localDocumentId", "fieldName", "fieldLabel", "verificationStatus", "updatedAt"]
+    },
+    "CloudProcessingLog": {
+      "title": "CloudProcessingLog",
+      "description": "Minimal operational AI processing log (never contains sensitive document text).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "localDocumentId": { "type": "string" },
+        "provider": { "type": "string" },
+        "model": { "type": "string" },
+        "processingStatus": { "type": "string" },
+        "processingDurationMs": { "type": "integer" },
+        "errorCode": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "localDocumentId", "provider", "model", "processingStatus", "processingDurationMs", "createdAt"]
+    },
+    "CloudDatasetExample": {
+      "title": "CloudDatasetExample",
+      "description": "Explicitly consented, user-reviewed intelligence example separated from operational document storage for future model evaluation/development.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "sourceDocumentId": { "type": "string" },
+        "inputType": { "type": "string" },
+        "aiGeneratedDescription": { "type": "string" },
+        "userCorrectedDescription": { "type": "string" },
+        "aiGeneratedKeywords": { "type": "array" },
+        "userCorrectedKeywords": { "type": "array" },
+        "contentCategory": { "type": "string" },
+        "documentType": { "type": "string" },
+        "consentForModelDevelopment": { "type": "boolean" },
+        "reviewStatus": { "type": "string" },
+        "modelVersion": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Submitted via FieldValue.serverTimestamp()" }
+      },
+      "required": ["userId", "sourceDocumentId", "inputType", "aiGeneratedDescription", "aiGeneratedKeywords", "contentCategory", "documentType", "consentForModelDevelopment", "reviewStatus", "modelVersion", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}/documents/{documentId}": {
+      "schema": { "$ref": "#/entities/CloudDocumentRecord" },
+      "description": "Per-user structured multimodal document intelligence metadata"
+    },
+    "/users/{userId}/documents/{documentId}/visual_analysis/{pageKey}": {
+      "schema": { "$ref": "#/entities/CloudVisualAnalysis" },
+      "description": "Per-page visual understanding entries under a user's document"
+    },
+    "/users/{userId}/documents/{documentId}/metadata_fields/{fieldKey}": {
+      "schema": { "$ref": "#/entities/CloudMetadataField" },
+      "description": "Extracted and user-verified schema fields under a user's document"
+    },
+    "/users/{userId}/ai_processing_logs/{logId}": {
+      "schema": { "$ref": "#/entities/CloudProcessingLog" },
+      "description": "Per-user AI processing telemetry without document content"
+    },
+    "/users/{userId}/dataset_examples/{exampleId}": {
+      "schema": { "$ref": "#/entities/CloudDatasetExample" },
+      "description": "Explicitly consented dataset examples isolated per user with withdrawal and deletion"
+    }
+  }
+}

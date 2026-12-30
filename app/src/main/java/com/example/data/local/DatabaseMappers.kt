@@ -119,17 +119,24 @@ fun com.example.data.local.entity.DocumentIntelligenceEntity.toDomain(): com.exa
         documentId = documentId,
         documentType = com.example.domain.model.DocumentKind.fromStored(documentType),
         documentTypeUserEdited = documentTypeUserEdited,
+        contentType = com.example.domain.model.ContentType.fromStored(contentType),
+        mainSubject = mainSubject,
         generatedTitle = generatedTitle,
         generatedTitleUserEdited = generatedTitleUserEdited,
         categoryId = categoryId,
         categoryUserEdited = categoryUserEdited,
         summary = summary,
+        detailedDescription = detailedDescription.ifBlank { summary },
+        userCorrectedDescription = userCorrectedDescription,
         processingStatus = com.example.domain.model.AiAnalysisStatus.fromStored(processingStatus),
         overallConfidence = overallConfidence,
         detectedLanguage = com.example.domain.model.DetectedLanguage.fromStored(detectedLanguage),
         conflictNotes = conflictNotes,
         aiProvider = aiProvider,
         modelVersion = modelVersion,
+        datasetConsent = datasetConsent,
+        datasetReviewStatus = com.example.domain.model.DatasetReviewStatus.fromStored(datasetReviewStatus),
+        cloudSyncStatus = com.example.domain.model.CloudSyncStatus.fromStored(cloudSyncStatus),
         errorMessage = errorMessage,
         createdAt = createdAt,
         updatedAt = updatedAt
@@ -150,4 +157,39 @@ fun com.example.data.local.entity.ExtractedFieldEntity.toDomain(): com.example.d
         hasConflict = hasConflict,
         conflictCandidates = conflictCandidates,
         updatedAt = updatedAt
+    )
+
+fun com.example.data.local.entity.DocumentKeywordEntity.toDomain(): com.example.domain.model.ValidatedKeyword =
+    com.example.domain.model.ValidatedKeyword(
+        keyword = keyword,
+        keywordType = com.example.domain.model.KeywordType.fromStored(keywordType),
+        relevanceScore = relevanceScore
+    )
+
+fun com.example.data.local.entity.VisualAnalysisEntity.toDomain(): com.example.domain.model.VisualAnalysisEntry =
+    com.example.domain.model.VisualAnalysisEntry(
+        id = id,
+        documentId = documentId,
+        pageNumber = pageNumber,
+        mainSubject = mainSubject,
+        visualDescription = visualDescription,
+        detectedObjects = detectedObjectsCsv.split("||").map { it.trim() }.filter { it.isNotBlank() },
+        sceneType = sceneType,
+        visibleText = visibleText,
+        confidence = confidence,
+        providerId = providerId,
+        modelVersion = modelVersion,
+        createdAt = createdAt
+    )
+
+fun com.example.data.local.entity.AiProcessingLogEntity.toDomain(): com.example.domain.model.AiProcessingLog =
+    com.example.domain.model.AiProcessingLog(
+        id = id,
+        documentId = documentId,
+        provider = provider,
+        model = model,
+        processingStatus = com.example.domain.model.AiAnalysisStatus.fromStored(processingStatus),
+        processingDurationMs = processingDurationMs,
+        errorCode = errorCode,
+        createdAt = createdAt
     )

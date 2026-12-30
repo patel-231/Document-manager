@@ -1,10 +1,13 @@
 package com.example.ui.screens.settings
 
+import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.backup.EncryptedBackupManager
+import com.example.data.cloud.CloudAccountState
+import com.example.data.cloud.CloudIntelligenceRepository
 import com.example.data.intelligence.DeviceAiCapabilityInspector
 import com.example.data.preferences.SettingsPreferences
 import com.example.domain.intelligence.CloudAIProvider
@@ -17,11 +20,13 @@ import com.example.domain.model.StorageStats
 import com.example.domain.model.ThemePreference
 import com.example.domain.processing.ProcessingManager
 import com.example.domain.repository.DocumentRepository
+import com.example.firebase.GoogleAuthHelper
 import com.example.ui.util.formatFileSize
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -35,7 +40,9 @@ data class SettingsUiState(
     val aiProviderMode: AiProviderMode = AiProviderMode.LOCAL_ONLY,
     val deviceAiReport: DeviceAiCapabilityReport? = null,
     val cloudAiAvailable: Boolean = false,
-    val cloudAiStatusNote: String = "No secure cloud backend connected in this build.",
+    val cloudAiStatusNote: String = "Gemini Cloud Multimodal AI available on request.",
+    val cloudAccount: CloudAccountState = CloudAccountState(),
+    val consentedDatasetCount: Int = 0,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
     val integrityReport: IntegrityReport? = null
@@ -47,12 +54,14 @@ class SettingsViewModel(
     private val preferences: SettingsPreferences,
     private val processingManager: ProcessingManager,
     private val capabilityInspector: DeviceAiCapabilityInspector? = null,
-    private val cloudAIProvider: CloudAIProvider? = null
+    private val cloudAIProvider: CloudAIProvider? = null,
+    private val cloudRepository: CloudIntelligenceRepository? = null
 ) : ViewModel() {
 
     private val isBusy = MutableStateFlow(false)
     private val statusMessage = MutableStateFlow<String?>(null)
     private val integrityReport = MutableStateFlow<IntegrityReport?>(null)
+    private val fallbackAccount = MutableStateFlow(CloudAccountState())
     private val cachedAiReport = capabilityInspector?.inspect()
 
     val uiState: StateFlow<SettingsUiState> = combine(
@@ -67,8 +76,12 @@ class SettingsViewModel(
         },
         combine(
             preferences.autoAnalyzeAiEnabled,
-            preferences.aiProviderMode
-        ) { autoAi, mode -> autoAi to mode },
+            preferences.aiProviderMode,
+            repository.observeConsentedDatasetCount(),
+            cloudRepository?.accountState ?: fallbackAccount
+        ) { autoAi, mode, datasetCount, account ->
+            AiAndCloudPrefs(autoAi, mode, datasetCount, account)
+        },
         isBusy,
         statusMessage,
         integrityReport
@@ -79,12 +92,14 @@ class SettingsViewModel(
             jobs = core.jobs,
             themePreference = core.themePreference,
             autoExtractEnabled = core.autoExtractEnabled,
-            autoAnalyzeAiEnabled = aiPrefs.first,
-            aiProviderMode = aiPrefs.second,
+            autoAnalyzeAiEnabled = aiPrefs.autoAi,
+            aiProviderMode = aiPrefs.mode,
             deviceAiReport = cachedAiReport,
             cloudAiAvailable = cloudAIProvider?.isAvailable == true,
             cloudAiStatusNote = cloudAIProvider?.unavailableReason
-                ?: "No secure cloud backend connected in this build.",
+                ?: "Gemini Multimodal AI ready (explicit consent required before any upload).",
+            cloudAccount = aiPrefs.account,
+            consentedDatasetCount = aiPrefs.datasetCount,
             isBusy = busy,
             statusMessage = msg,
             integrityReport = report
@@ -103,6 +118,13 @@ class SettingsViewModel(
         val autoExtractEnabled: Boolean
     )
 
+    private data class AiAndCloudPrefs(
+        val autoAi: Boolean,
+        val mode: AiProviderMode,
+        val datasetCount: Int,
+        val account: CloudAccountState
+    )
+
     fun setThemePreference(pref: ThemePreference) {
         viewModelScope.launch { preferences.setThemePreference(pref) }
     }
@@ -117,6 +139,42 @@ class SettingsViewModel(
 
     fun setAiProviderMode(mode: AiProviderMode) {
         viewModelScope.launch { preferences.setAiProviderMode(mode) }
+    }
+
+    fun signInWithGoogle(context: Context) {
+        viewModelScope.launch {
+            isBusy.value = true
+            val res = GoogleAuthHelper.signInInteractive(context)
+            cloudRepository?.refreshAccountState()
+            statusMessage.value = res.fold(
+                onSuccess = { user -> "Signed in as ${user.email ?: user.displayName ?: "Google user"}." },
+                onFailure = { it.message ?: "Google Sign-In failed." }
+            )
+            isBusy.value = false
+        }
+    }
+
+    fun signOutGoogle(context: Context) {
+        viewModelScope.launch {
+            isBusy.value = true
+            GoogleAuthHelper.signOut(context)
+            cloudRepository?.refreshAccountState()
+            statusMessage.value = "Signed out of Cloud Database. Local vault stays on this device."
+            isBusy.value = false
+        }
+    }
+
+    fun deleteAllCloudDatasetExamples() {
+        val cloudRepo = cloudRepository ?: return
+        viewModelScope.launch {
+            isBusy.value = true
+            val res = cloudRepo.deleteAllUserDatasetExamples()
+            statusMessage.value = res.fold(
+                onSuccess = { count -> "Deleted $count consented dataset example(s) from your cloud account." },
+                onFailure = { it.message ?: "Could not delete dataset examples." }
+            )
+            isBusy.value = false
+        }
     }
 
     fun verifyIntegrity() {
@@ -208,12 +266,19 @@ class SettingsViewModel(
         private val preferences: SettingsPreferences,
         private val processingManager: ProcessingManager,
         private val capabilityInspector: DeviceAiCapabilityInspector? = null,
-        private val cloudAIProvider: CloudAIProvider? = null
+        private val cloudAIProvider: CloudAIProvider? = null,
+        private val cloudRepository: CloudIntelligenceRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
             return SettingsViewModel(
-                repository, backupManager, preferences, processingManager, capabilityInspector, cloudAIProvider
+                repository,
+                backupManager,
+                preferences,
+                processingManager,
+                capabilityInspector,
+                cloudAIProvider,
+                cloudRepository
             ) as T
         }
     }

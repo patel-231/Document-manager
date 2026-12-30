@@ -38,7 +38,10 @@ class DocumentIntelligenceTest {
 
     private val localProvider = RuleBasedLocalAIProvider()
     private val cloudProvider = UnconfiguredCloudAIProvider()
-    private val providerManager = AIProviderManager(localProvider, cloudProvider)
+    private val providerManager = AIProviderManager(
+        localProvider = localProvider,
+        cloudVisionProvider = cloudProvider
+    )
 
     @Test
     fun scenario1_and_3_purchaseInvoice_classifiesExtractsFieldsTitleSummaryKeywords() = runTest {
@@ -59,6 +62,7 @@ class DocumentIntelligenceTest {
             AiAnalysisRequest(
                 documentId = "doc_inv",
                 originalFileName = "IMG_20261230.pdf",
+                mimeType = "application/pdf",
                 totalPages = 1,
                 pages = listOf(AiPageInput(1, text))
             )
@@ -101,6 +105,7 @@ class DocumentIntelligenceTest {
             AiAnalysisRequest(
                 documentId = "cam_70",
                 originalFileName = "CamScanner_01.pdf",
+                mimeType = "application/pdf",
                 totalPages = 70,
                 pages = pages
             )
@@ -127,7 +132,7 @@ class DocumentIntelligenceTest {
         """.trimIndent()
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("elec_1", "scan_bill.pdf", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("elec_1", "scan_bill.pdf", "application/pdf", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
 
         assertEquals(DocumentKind.ELECTRICITY_BILL, res.documentType)
@@ -152,7 +157,7 @@ class DocumentIntelligenceTest {
         """.trimIndent()
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("bank_1", "stmt.pdf", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("bank_1", "stmt.pdf", "application/pdf", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
 
         assertEquals(DocumentKind.BANK_STATEMENT, res.documentType)
@@ -174,7 +179,7 @@ class DocumentIntelligenceTest {
         """.trimIndent()
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("agr_1", "contract.pdf", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("agr_1", "contract.pdf", "application/pdf", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
 
         assertEquals(DocumentKind.AGREEMENT, res.documentType)
@@ -198,7 +203,7 @@ class DocumentIntelligenceTest {
         """.trimIndent()
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("cert_1", "cert_scan.jpg", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("cert_1", "cert_scan.jpg", "image/jpeg", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
 
         assertEquals(DocumentKind.CERTIFICATE, res.documentType)
@@ -218,7 +223,7 @@ class DocumentIntelligenceTest {
         """.trimIndent()
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("guj_1", "guj_bill.jpg", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("guj_1", "guj_bill.jpg", "image/jpeg", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
 
         assertEquals(DetectedLanguage.GUJARATI, res.detectedLanguage)
@@ -230,7 +235,7 @@ class DocumentIntelligenceTest {
     fun scenario10_incompleteDocument_returnsNullForMissingFieldsWithoutInventing() = runTest {
         val text = "Tax Invoice\nInvoice No: INV-77\nSubtotal: ₹500"
         val res = localProvider.analyze(
-            AiAnalysisRequest("inc_1", "partial.pdf", 1, listOf(AiPageInput(1, text)))
+            AiAnalysisRequest("inc_1", "partial.pdf", "application/pdf", 1, listOf(AiPageInput(1, text)))
         ).getOrThrow()
         val fields = res.fields.associateBy { it.fieldName }
         assertNull("Missing GSTIN must be null, never invented", fields["gstin"]?.fieldValue)
@@ -243,7 +248,7 @@ class DocumentIntelligenceTest {
         val p2 = AiPageInput(2, "Summary Page\nTotal Amount: ₹48,000.00")
 
         val res = localProvider.analyze(
-            AiAnalysisRequest("conf_1", "conflict_inv.pdf", 2, listOf(p1, p2))
+            AiAnalysisRequest("conf_1", "conflict_inv.pdf", "application/pdf", 2, listOf(p1, p2))
         ).getOrThrow()
 
         assertEquals(AiAnalysisStatus.NEEDS_REVIEW, res.status)
@@ -261,6 +266,7 @@ class DocumentIntelligenceTest {
             AiAnalysisRequest(
                 "low_1",
                 "blurry.jpg",
+                "image/jpeg",
                 1,
                 listOf(
                     AiPageInput(
@@ -284,7 +290,7 @@ class DocumentIntelligenceTest {
             AiPageInput(p, "Quarterly Business Report section $p. Revenue analysis and findings ".repeat(80))
         }
         val res = localProvider.analyze(
-            AiAnalysisRequest("big_1", "annual_120.pdf", 120, largePages)
+            AiAnalysisRequest("big_1", "annual_120.pdf", "application/pdf", 120, largePages)
         ).getOrThrow()
         assertEquals(DocumentKind.BUSINESS_REPORT, res.documentType)
         assertTrue(res.summary.contains("120 page(s)"))
@@ -293,13 +299,13 @@ class DocumentIntelligenceTest {
     @Test
     fun scenario14_and_15_emptyAndUnclassifiableDocuments_returnOtherAndNeedsReview() = runTest {
         val emptyRes = localProvider.analyze(
-            AiAnalysisRequest("emp_1", "blank.pdf", 1, listOf(AiPageInput(1, "   ")))
+            AiAnalysisRequest("emp_1", "blank.pdf", "application/pdf", 1, listOf(AiPageInput(1, "   ")))
         ).getOrThrow()
         assertEquals(DocumentKind.OTHER, emptyRes.documentType)
         assertEquals(AiAnalysisStatus.NEEDS_REVIEW, emptyRes.status)
 
         val unknownRes = localProvider.analyze(
-            AiAnalysisRequest("unk_1", "random.txt", 1, listOf(AiPageInput(1, "Blue skies over quiet hills on Sunday afternoon.")))
+            AiAnalysisRequest("unk_1", "random.txt", "text/plain", 1, listOf(AiPageInput(1, "Blue skies over quiet hills on Sunday afternoon.")))
         ).getOrThrow()
         assertEquals(DocumentKind.OTHER, unknownRes.documentType)
         assertEquals(AiAnalysisStatus.NEEDS_REVIEW, unknownRes.status)
@@ -316,18 +322,26 @@ class DocumentIntelligenceTest {
         assertTrue(payload.excerptPreview.contains("ABC Industries"))
 
         val rejected = cloudProvider.analyzeWithConsent(
-            AiAnalysisRequest("d1", "inv.pdf", 1, listOf(AiPageInput(1, "text"))),
+            AiAnalysisRequest("d1", "inv.pdf", "application/pdf", 1, listOf(AiPageInput(1, "text"))),
             consentGranted = false
         )
         assertTrue(rejected.isFailure)
 
-        // When cloud is unconfigured, AIProviderManager safely falls back to local offline AI
-        val fallback = providerManager.analyzeDocument(
-            AiAnalysisRequest("d1", "inv.pdf", 1, listOf(AiPageInput(1, "Purchase Invoice\nInvoice No: INV-99\nTotal: ₹1,000"))),
+        // When cloud is unconfigured and user explicitly asks for Cloud AI, surface honest error
+        val cloudAttempt = providerManager.analyzeDocument(
+            AiAnalysisRequest("d1", "inv.pdf", "application/pdf", 1, listOf(AiPageInput(1, "Purchase Invoice\nInvoice No: INV-99\nTotal: ₹1,000"))),
             mode = AiProviderMode.ASK_BEFORE_CLOUD,
             preferCloudWithConsent = true
+        )
+        assertTrue(cloudAttempt.isFailure)
+
+        // Default LOCAL_ONLY mode always runs offline on-device AI cleanly
+        val localRun = providerManager.analyzeDocument(
+            AiAnalysisRequest("d1", "inv.pdf", "application/pdf", 1, listOf(AiPageInput(1, "Purchase Invoice\nInvoice No: INV-99\nTotal: ₹1,000"))),
+            mode = AiProviderMode.LOCAL_ONLY,
+            preferCloudWithConsent = false
         ).getOrThrow()
-        assertEquals(RuleBasedLocalAIProvider.PROVIDER_ID, fallback.providerId)
+        assertEquals(RuleBasedLocalAIProvider.PROVIDER_ID, localRun.providerId)
     }
 
     @Test
@@ -384,6 +398,9 @@ class DocumentIntelligenceTest {
                 intelligenceDao = db.documentIntelligenceDao(),
                 extractedFieldDao = db.extractedFieldDao(),
                 keywordDao = db.documentKeywordDao(),
+                visualAnalysisDao = db.visualAnalysisDao(),
+                processingLogDao = db.aiProcessingLogDao(),
+                storageManager = com.example.data.storage.InternalFileStorageManager(context),
                 providerManager = providerManager
             )
 

@@ -69,6 +69,7 @@ import com.example.data.processing.ProcessingNotificationHelper
 import com.example.di.AppContainer
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.UploadSummary
+import com.example.firebase.configureAppCheck
 import com.example.ui.components.UploadSummaryDialog
 import com.example.ui.navigation.NavRoutes
 import com.example.ui.screens.files.FilesScreen
@@ -148,6 +149,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        configureAppCheck(this, intent)
         enableEdgeToEdge()
         if (intent?.getBooleanExtra(ProcessingNotificationHelper.EXTRA_OPEN_PROCESSING_HISTORY, false) == true) {
             openHistoryRequestCounter.intValue++
@@ -402,7 +404,8 @@ private fun DocVaultRoot(
                                     preferences = container.settingsPreferences,
                                     processingManager = container.processingManager,
                                     capabilityInspector = container.deviceAiCapabilityInspector,
-                                    cloudAIProvider = container.cloudAIProvider
+                                    cloudAIProvider = container.cloudAIProvider,
+                                    cloudRepository = container.cloudIntelligenceRepository
                                 )
                             )
                             SettingsScreen(
@@ -450,7 +453,8 @@ private fun DocVaultRoot(
                                     documentId = docId,
                                     repository = container.documentRepository,
                                     storageManager = container.fileStorageManager,
-                                    cloudAIProvider = container.cloudAIProvider
+                                    cloudAIProvider = container.cloudAIProvider,
+                                    cloudRepository = container.cloudIntelligenceRepository
                                 )
                             )
                             DocumentViewerScreen(

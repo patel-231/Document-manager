@@ -3,6 +3,7 @@ package com.example.data.repository
 import android.content.Context
 import com.example.data.intelligence.DocumentIntelligenceCoordinator
 import com.example.data.local.DocVaultDatabase
+import com.example.data.local.dao.AiProcessingLogDao
 import com.example.data.local.dao.CategoryDao
 import com.example.data.local.dao.DocumentDao
 import com.example.data.local.dao.DocumentIntelligenceDao
@@ -11,6 +12,7 @@ import com.example.data.local.dao.DocumentMetadataDao
 import com.example.data.local.dao.DocumentPageDao
 import com.example.data.local.dao.ExtractedFieldDao
 import com.example.data.local.dao.ProcessingJobDao
+import com.example.data.local.dao.VisualAnalysisDao
 import com.example.data.local.entity.CategoryEntity
 import com.example.data.local.entity.DocumentEntity
 import com.example.data.local.entity.DocumentIntelligenceEntity
@@ -65,6 +67,8 @@ class LocalDocumentRepository(
     private val intelligenceDao: DocumentIntelligenceDao,
     private val extractedFieldDao: ExtractedFieldDao,
     private val keywordDao: DocumentKeywordDao,
+    private val visualAnalysisDao: VisualAnalysisDao,
+    private val processingLogDao: AiProcessingLogDao,
     private val intelligenceCoordinator: DocumentIntelligenceCoordinator,
     private val storageManager: FileStorageManager,
     private val searchEngine: DocumentSearchEngine,
@@ -124,12 +128,18 @@ class LocalDocumentRepository(
         val intelligenceFlow = combine(
             intelligenceDao.observeByDocumentId(documentId),
             extractedFieldDao.observeByDocumentId(documentId),
-            keywordDao.observeByDocumentId(documentId)
-        ) { intel, fields, keywords ->
+            keywordDao.observeByDocumentId(documentId),
+            visualAnalysisDao.observeByDocumentId(documentId),
+            processingLogDao.observeByDocumentId(documentId)
+        ) { intel, fields, keywords, visuals, logs ->
+            val validated = keywords.map { it.toDomain() }
             DocumentIntelligenceBundle(
                 intelligence = intel?.toDomain(),
                 fields = fields.map { it.toDomain() },
-                keywords = keywords.map { it.keyword }
+                keywords = validated.map { it.keyword },
+                validatedKeywords = validated,
+                visualAnalyses = visuals.map { it.toDomain() },
+                processingLogs = logs.map { it.toDomain() }
             )
         }
         return combine(coreFlow, intelligenceFlow) { detail, intelBundle ->
@@ -335,6 +345,34 @@ class LocalDocumentRepository(
             }
         }
     }
+
+    override suspend fun saveUserDescription(documentId: String, newDescription: String) =
+        withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val cleaned = newDescription.trim().ifBlank { null }
+            val existing = intelligenceDao.getByDocumentId(documentId) ?: return@withContext
+            intelligenceDao.upsert(
+                existing.copy(
+                    userCorrectedDescription = cleaned,
+                    updatedAt = now
+                )
+            )
+        }
+
+    override suspend fun setDatasetConsent(documentId: String, consented: Boolean) =
+        withContext(Dispatchers.IO) {
+            intelligenceDao.updateDatasetConsent(documentId, consented, System.currentTimeMillis())
+        }
+
+    override suspend fun updateCloudSyncStatus(
+        documentId: String,
+        status: com.example.domain.model.CloudSyncStatus
+    ) = withContext(Dispatchers.IO) {
+        intelligenceDao.updateCloudSyncStatus(documentId, status.name, System.currentTimeMillis())
+    }
+
+    override fun observeConsentedDatasetCount(): Flow<Int> =
+        intelligenceDao.observeConsentedDatasetCount()
 
     override suspend fun updateIntelligenceType(documentId: String, kind: DocumentKind) =
         withContext(Dispatchers.IO) {

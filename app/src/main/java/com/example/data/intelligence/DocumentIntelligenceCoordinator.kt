@@ -1,6 +1,7 @@
 package com.example.data.intelligence
 
 import com.example.data.local.DocVaultDatabase
+import com.example.data.local.dao.AiProcessingLogDao
 import com.example.data.local.dao.CategoryDao
 import com.example.data.local.dao.DocumentDao
 import com.example.data.local.dao.DocumentIntelligenceDao
@@ -8,29 +9,37 @@ import com.example.data.local.dao.DocumentKeywordDao
 import com.example.data.local.dao.DocumentMetadataDao
 import com.example.data.local.dao.DocumentPageDao
 import com.example.data.local.dao.ExtractedFieldDao
+import com.example.data.local.dao.VisualAnalysisDao
+import com.example.data.local.entity.AiProcessingLogEntity
 import com.example.data.local.entity.DocumentIntelligenceEntity
 import com.example.data.local.entity.DocumentKeywordEntity
 import com.example.data.local.entity.DocumentMetadataEntity
 import com.example.data.local.entity.ExtractedFieldEntity
+import com.example.data.local.entity.VisualAnalysisEntity
 import com.example.domain.intelligence.AIProviderManager
 import com.example.domain.intelligence.AiAnalysisRequest
 import com.example.domain.intelligence.AiPageInput
 import com.example.domain.intelligence.CloudConsentPayload
+import com.example.domain.intelligence.MultimodalPageSelector
 import com.example.domain.model.AiAnalysisStatus
 import com.example.domain.model.AiProviderMode
+import com.example.domain.model.CloudSyncStatus
 import com.example.domain.model.DocumentKind
 import com.example.domain.model.FieldVerificationStatus
+import com.example.domain.model.KeywordType
 import com.example.domain.model.PageExtractionMethod
 import com.example.domain.model.PageOcrStatus
+import com.example.domain.model.ValidatedKeyword
+import com.example.domain.storage.FileStorageManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /**
- * Coordinates Phase 3A Document Intelligence end-to-end against Room:
- * - Reads existing extracted pages in bounded chunks (never re-runs OCR!).
- * - Selects provider through AIProviderManager (Local AI default).
- * - Preserves ALL user-verified and user-edited fields and user-edited title/type/category.
- * - Never touches original PDF/image files or logs extracted document text.
+ * Coordinates multimodal Phase 3A Document Intelligence end-to-end against Room:
+ * - Reads existing extracted pages in bounded chunks (never re-runs OCR).
+ * - Resolves original file path for local visual metadata inspection or consented Gemini vision analysis.
+ * - Persists visual_analysis, validated keywords (with type & relevance), and minimal processing logs.
+ * - Preserves ALL user-verified/user-edited fields, title/type/category, corrected description, and dataset consent.
  */
 class DocumentIntelligenceCoordinator(
     private val categoryDao: CategoryDao,
@@ -40,6 +49,9 @@ class DocumentIntelligenceCoordinator(
     private val intelligenceDao: DocumentIntelligenceDao,
     private val extractedFieldDao: ExtractedFieldDao,
     private val keywordDao: DocumentKeywordDao,
+    private val visualAnalysisDao: VisualAnalysisDao,
+    private val processingLogDao: AiProcessingLogDao,
+    private val storageManager: FileStorageManager,
     private val providerManager: AIProviderManager
 ) {
 
@@ -49,7 +61,13 @@ class DocumentIntelligenceCoordinator(
             val pages = loadBoundedPages(documentId, maxPages = 10)
             val intel = intelligenceDao.getByDocumentId(documentId)
             val title = intel?.generatedTitle?.takeIf { it.isNotBlank() } ?: doc.title
-            providerManager.buildCloudConsentPayload(documentId, title, pages)
+            providerManager.buildCloudConsentPayload(
+                documentId = documentId,
+                documentTitle = title,
+                pages = pages,
+                mimeType = doc.mimeType,
+                totalPages = doc.pageCount.coerceAtLeast(pages.maxOfOrNull { it.pageNumber } ?: 1)
+            )
         }
 
     suspend fun markWaiting(documentId: String) = withContext(Dispatchers.IO) {
@@ -99,8 +117,15 @@ class DocumentIntelligenceCoordinator(
                 )
             )
 
-            // Read extracted pages in bounded memory-safe chunks (never re-runs OCR)
             val pages = loadBoundedPages(documentId, maxPages = MAX_ANALYZED_PAGES)
+            val totalPages = doc.pageCount.coerceAtLeast(pages.maxOfOrNull { it.pageNumber } ?: 1)
+            val originalPath = runCatching { storageManager.getFile(doc.storedRelativePath).absolutePath }.getOrNull()
+            val selectedVisionPages = if (preferCloudWithConsent) {
+                MultimodalPageSelector.selectPriorityPages(doc.mimeType, totalPages, pages)
+            } else {
+                emptyList()
+            }
+
             val effectiveForcedKind = forcedKindOverride
                 ?: if (existingIntel?.documentTypeUserEdited == true) {
                     DocumentKind.fromStored(existingIntel.documentType)
@@ -109,8 +134,11 @@ class DocumentIntelligenceCoordinator(
             val request = AiAnalysisRequest(
                 documentId = documentId,
                 originalFileName = doc.originalFileName,
-                totalPages = doc.pageCount.coerceAtLeast(pages.maxOfOrNull { it.pageNumber } ?: 1),
+                mimeType = doc.mimeType,
+                totalPages = totalPages,
                 pages = pages,
+                originalFilePath = originalPath,
+                selectedVisionPages = selectedVisionPages,
                 forcedKind = effectiveForcedKind
             )
 
@@ -125,15 +153,26 @@ class DocumentIntelligenceCoordinator(
                 intelligenceDao.updateStatus(
                     documentId = documentId,
                     status = AiAnalysisStatus.FAILED.name,
-                    errorMessage = err.message?.take(200) ?: "Analysis failed locally.",
+                    errorMessage = err.message?.take(200) ?: "Analysis failed.",
                     updatedAt = failNow
+                )
+                processingLogDao.insert(
+                    AiProcessingLogEntity(
+                        documentId = documentId,
+                        provider = if (preferCloudWithConsent) providerManager.cloudVisionProvider.providerId else providerManager.localProvider.providerId,
+                        model = if (preferCloudWithConsent) providerManager.cloudVisionProvider.modelVersion else providerManager.localProvider.modelVersion,
+                        processingStatus = AiAnalysisStatus.FAILED.name,
+                        processingDurationMs = (failNow - startNow).coerceAtLeast(0L),
+                        errorCode = err::class.java.simpleName.take(80),
+                        createdAt = failNow
+                    )
                 )
                 throw err
             }
 
             val doneNow = System.currentTimeMillis()
 
-            // Respect user-edited type/title/category — never overwrite silently!
+            // Respect user-edited type/title/category/description/consent — never overwrite silently!
             val keepType = existingIntel?.documentTypeUserEdited == true && forcedKindOverride == null
             val finalType = if (keepType) existingIntel!!.documentType else output.documentType.name
 
@@ -150,17 +189,28 @@ class DocumentIntelligenceCoordinator(
                     documentId = documentId,
                     documentType = finalType,
                     documentTypeUserEdited = existingIntel?.documentTypeUserEdited == true || forcedKindOverride != null,
+                    contentType = output.contentType.name,
+                    mainSubject = output.mainSubject,
                     generatedTitle = finalTitle,
                     generatedTitleUserEdited = keepTitle,
                     categoryId = finalCategoryId,
                     categoryUserEdited = keepCategory,
                     summary = output.summary,
+                    detailedDescription = output.detailedDescription.ifBlank { output.summary },
+                    userCorrectedDescription = existingIntel?.userCorrectedDescription,
                     processingStatus = output.status.name,
                     overallConfidence = output.overallConfidence,
                     detectedLanguage = output.detectedLanguage.name,
                     conflictNotes = output.conflictNotes,
                     aiProvider = output.providerId,
                     modelVersion = output.modelVersion,
+                    datasetConsent = existingIntel?.datasetConsent == true,
+                    datasetReviewStatus = existingIntel?.datasetReviewStatus ?: "PENDING",
+                    cloudSyncStatus = if (existingIntel?.cloudSyncStatus == CloudSyncStatus.SYNCED.name) {
+                        CloudSyncStatus.PENDING_SYNC.name
+                    } else {
+                        existingIntel?.cloudSyncStatus ?: CloudSyncStatus.LOCAL_ONLY.name
+                    },
                     errorMessage = null,
                     createdAt = existingIntel?.createdAt ?: doneNow,
                     updatedAt = doneNow
@@ -197,7 +247,6 @@ class DocumentIntelligenceCoordinator(
                     )
                 }
             }
-            // Also keep any user-protected custom fields from a previous schema
             for ((name, existing) in existingFieldsByName) {
                 if (name !in processedNames &&
                     FieldVerificationStatus.fromStored(existing.verificationStatus).isProtectedFromOverwrite
@@ -206,23 +255,66 @@ class DocumentIntelligenceCoordinator(
                 }
             }
 
-            // Replace unverified AI suggestions for this document, then upsert merged list
             extractedFieldDao.deleteUnverifiedForDocument(documentId)
             if (fieldsToKeep.isNotEmpty()) {
                 extractedFieldDao.upsertAll(fieldsToKeep)
             }
 
-            // Refresh keywords table cleanly
+            // Refresh validated keywords table cleanly
             keywordDao.deleteByDocumentId(documentId)
-            if (output.keywords.isNotEmpty()) {
+            val kwToSave = output.validatedKeywords.ifEmpty {
+                output.keywords.distinct().map { ValidatedKeyword(it, KeywordType.TOPIC, 0.7f) }
+            }
+            if (kwToSave.isNotEmpty()) {
                 keywordDao.insertAll(
-                    output.keywords.distinct().map { kw ->
-                        DocumentKeywordEntity(documentId = documentId, keyword = kw)
+                    kwToSave.distinctBy { it.keyword.lowercase() }.map { kw ->
+                        DocumentKeywordEntity(
+                            documentId = documentId,
+                            keyword = kw.keyword,
+                            keywordType = kw.keywordType.name,
+                            relevanceScore = kw.relevanceScore
+                        )
                     }
                 )
             }
 
-            // Keep legacy document_metadata table synchronized for Phase 1 search/backup
+            // Refresh page-level visual analysis results
+            visualAnalysisDao.deleteByDocumentId(documentId)
+            if (output.visualAnalyses.isNotEmpty()) {
+                visualAnalysisDao.upsertAll(
+                    output.visualAnalyses.map { v ->
+                        VisualAnalysisEntity(
+                            documentId = documentId,
+                            pageNumber = v.pageNumber,
+                            mainSubject = v.mainSubject,
+                            visualDescription = v.visualDescription,
+                            detectedObjectsCsv = v.detectedObjects.joinToString("||"),
+                            sceneType = v.sceneType,
+                            visibleText = v.visibleText,
+                            confidence = v.confidence,
+                            providerId = v.providerId,
+                            modelVersion = v.modelVersion,
+                            createdAt = doneNow
+                        )
+                    }
+                )
+            }
+
+            // Append minimal operational log (never stores sensitive document text)
+            processingLogDao.insert(
+                AiProcessingLogEntity(
+                    documentId = documentId,
+                    provider = output.providerId,
+                    model = output.modelVersion,
+                    processingStatus = output.status.name,
+                    processingDurationMs = output.processingDurationMs.takeIf { it > 0L }
+                        ?: (doneNow - startNow).coerceAtLeast(0L),
+                    errorCode = output.errorCode,
+                    createdAt = doneNow
+                )
+            )
+
+            // Keep legacy document_metadata synchronized for search/backup
             val existingMeta = metadataDao.getByDocumentId(documentId)
             val dateSummary = fieldsToKeep
                 .filter { it.fieldName.contains("date") && !it.fieldValue.isNullOrBlank() }
@@ -240,12 +332,18 @@ class DocumentIntelligenceCoordinator(
                 .take(6)
                 .joinToString(", ")
 
+            val detectedLabel = if (output.contentType.isVisualOnly && DocumentKind.fromStored(finalType) == DocumentKind.OTHER) {
+                output.contentType.label
+            } else {
+                DocumentKind.fromStored(finalType).label
+            }
+
             metadataDao.upsert(
                 DocumentMetadataEntity(
                     documentId = documentId,
-                    detectedType = DocumentKind.fromStored(finalType).label,
+                    detectedType = detectedLabel,
                     suggestedTitle = finalTitle,
-                    keywords = output.keywords.joinToString(", "),
+                    keywords = kwToSave.joinToString(", ") { it.keyword },
                     detectedDates = dateSummary.ifBlank { existingMeta?.detectedDates.orEmpty() },
                     referenceNumbers = refSummary.ifBlank { existingMeta?.referenceNumbers.orEmpty() },
                     imageWidthPx = existingMeta?.imageWidthPx,
@@ -255,7 +353,6 @@ class DocumentIntelligenceCoordinator(
                 )
             )
 
-            // Move document out of default "General" category when AI suggests a clear category
             if (!keepCategory && doc.categoryId == DocVaultDatabase.DEFAULT_CATEGORY_ID &&
                 finalCategoryId != null && finalCategoryId != doc.categoryId
             ) {
@@ -283,10 +380,6 @@ class DocumentIntelligenceCoordinator(
         return DocVaultDatabase.DEFAULT_CATEGORY_ID.takeIf { categoryDao.getById(it) != null }
     }
 
-    /**
-     * Loads pages in bounded chunks (first 25 pages + last 5 pages for huge 70+ page PDFs)
-     * so field extraction stays fast and memory-safe while checking totals/signatures at the end.
-     */
     private suspend fun loadBoundedPages(documentId: String, maxPages: Int): List<AiPageInput> {
         val pageNumbers = pageDao.getPageNumbersForDocument(documentId)
         if (pageNumbers.isEmpty()) return emptyList()
@@ -312,7 +405,9 @@ class DocumentIntelligenceCoordinator(
                         .getOrDefault(PageExtractionMethod.NATIVE_PDF),
                     ocrStatus = runCatching { PageOcrStatus.valueOf(row.ocrStatus) }
                         .getOrDefault(PageOcrStatus.COMPLETED),
-                    ocrConfidence = row.ocrConfidence
+                    ocrConfidence = row.ocrConfidence,
+                    widthPx = row.widthPx,
+                    heightPx = row.heightPx
                 )
             )
         }

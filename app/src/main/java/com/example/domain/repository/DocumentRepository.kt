@@ -39,6 +39,10 @@ interface DocumentRepository {
 
     // Phase 3A Automatic Document Intelligence
     suspend fun saveGeneratedTitle(documentId: String, newTitle: String, applyAsDisplayTitle: Boolean = false)
+    suspend fun saveUserDescription(documentId: String, newDescription: String)
+    suspend fun setDatasetConsent(documentId: String, consented: Boolean)
+    suspend fun updateCloudSyncStatus(documentId: String, status: com.example.domain.model.CloudSyncStatus)
+    fun observeConsentedDatasetCount(): Flow<Int>
     suspend fun updateIntelligenceType(documentId: String, kind: DocumentKind)
     suspend fun updateIntelligenceCategory(documentId: String, categoryId: String)
     suspend fun updateExtractedField(documentId: String, fieldName: String, fieldLabel: String, newValue: String?)

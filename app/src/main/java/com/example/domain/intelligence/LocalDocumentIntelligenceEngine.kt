@@ -1,10 +1,13 @@
 package com.example.domain.intelligence
 
 import com.example.domain.model.AiAnalysisStatus
+import com.example.domain.model.ContentType
 import com.example.domain.model.DetectedLanguage
 import com.example.domain.model.DocumentKind
 import com.example.domain.model.ExtractedField
+import com.example.domain.model.KeywordType
 import com.example.domain.model.PageOcrStatus
+import com.example.domain.model.ValidatedKeyword
 import java.util.Locale
 
 /**
@@ -16,7 +19,7 @@ import java.util.Locale
  * Supports English and Gujarati script detection + common Gujarati document keywords.
  * Never fabricates missing information and explicitly flags conflicts & low confidence.
  */
-class RuleBasedLocalAIProvider : LocalAIProvider {
+class RuleBasedLocalAIProvider : LocalTextAIProvider {
     override val providerId: String = PROVIDER_ID
     override val displayName: String = "DocVault Local AI"
     override val modelVersion: String = MODEL_VERSION
@@ -118,22 +121,37 @@ class RuleBasedLocalAIProvider : LocalAIProvider {
     override suspend fun analyze(request: AiAnalysisRequest): Result<AiAnalysisOutput> = runCatching {
         val now = System.currentTimeMillis()
         val nonEmptyPages = request.pages.filter { it.text.isNotBlank() }
+        val isImage = request.mimeType.startsWith("image/", ignoreCase = true)
 
         if (nonEmptyPages.isEmpty()) {
             val cleanFallback = cleanFilenameTitle(request.originalFileName)
+            val fallbackContentType = if (isImage) ContentType.OTHER_IMAGE else ContentType.DOCUMENT
+            val fallbackCategory = (request.forcedKind ?: DocumentKind.OTHER).let {
+                if (isImage && it == DocumentKind.OTHER) fallbackContentType.defaultCategoryName else it.defaultCategoryName
+            }
+            val fallbackSummary = if (isImage) {
+                "No readable text found in this image offline. Use Cloud Multimodal AI to identify scenes, objects, or readable details like a clock time."
+            } else {
+                "No readable text is available yet for automatic analysis. Run OCR or add manual text to enable document understanding."
+            }
             return@runCatching AiAnalysisOutput(
                 documentType = request.forcedKind ?: DocumentKind.OTHER,
-                suggestedCategoryName = (request.forcedKind ?: DocumentKind.OTHER).defaultCategoryName,
+                contentType = fallbackContentType,
+                mainSubject = null,
+                suggestedCategoryName = fallbackCategory,
                 generatedTitle = cleanFallback,
-                summary = "No readable text is available yet for automatic analysis. Run OCR or add manual text to enable document understanding.",
+                summary = fallbackSummary,
+                detailedDescription = fallbackSummary,
                 fields = emptyList(),
                 keywords = emptyList(),
+                validatedKeywords = emptyList(),
                 overallConfidence = 0f,
                 detectedLanguage = DetectedLanguage.UNKNOWN,
                 status = AiAnalysisStatus.NEEDS_REVIEW,
                 conflictNotes = null,
                 providerId = providerId,
-                modelVersion = modelVersion
+                modelVersion = modelVersion,
+                processingDurationMs = (System.currentTimeMillis() - now).coerceAtLeast(0L)
             )
         }
 
@@ -160,12 +178,13 @@ class RuleBasedLocalAIProvider : LocalAIProvider {
             fields = fields
         )
 
-        val keywords = extractKeywords(
+        val validatedKeywords = extractValidatedKeywords(
             originalFileName = request.originalFileName,
             kind = detectedKind,
             fields = fields,
             pages = nonEmptyPages
         )
+        val keywords = validatedKeywords.map { it.keyword }
 
         val summary = buildGroundedSummary(
             kind = detectedKind,
@@ -192,19 +211,42 @@ class RuleBasedLocalAIProvider : LocalAIProvider {
             else -> AiAnalysisStatus.COMPLETED
         }
 
+        val resolvedContentType = when {
+            isImage && detectedKind == DocumentKind.OTHER -> ContentType.OTHER_IMAGE
+            request.mimeType.equals("application/pdf", ignoreCase = true) &&
+                request.totalPages > 1 &&
+                request.pages.any { it.text.isBlank() } -> ContentType.MIXED_PDF
+            else -> ContentType.DOCUMENT
+        }
+        val inferredSubject = fields.firstOrNull {
+            it.fieldName in setOf(
+                "seller_name", "service_provider", "bank_name", "agreement_title",
+                "certificate_type", "merchant_name", "organization"
+            ) && !it.fieldValue.isNullOrBlank()
+        }?.fieldValue ?: detectedKind.takeIf { it != DocumentKind.OTHER }?.label
+
         AiAnalysisOutput(
             documentType = detectedKind,
-            suggestedCategoryName = detectedKind.defaultCategoryName,
+            contentType = resolvedContentType,
+            mainSubject = inferredSubject,
+            suggestedCategoryName = if (resolvedContentType == ContentType.OTHER_IMAGE && detectedKind == DocumentKind.OTHER) {
+                resolvedContentType.defaultCategoryName
+            } else {
+                detectedKind.defaultCategoryName
+            },
             generatedTitle = generatedTitle,
             summary = summary,
+            detailedDescription = summary,
             fields = fields,
             keywords = keywords,
+            validatedKeywords = validatedKeywords,
             overallConfidence = overallConfidence,
             detectedLanguage = language,
             status = status,
             conflictNotes = conflictNotes.takeIf { it.isNotEmpty() }?.joinToString(" · "),
             providerId = providerId,
-            modelVersion = modelVersion
+            modelVersion = modelVersion,
+            processingDurationMs = (System.currentTimeMillis() - now).coerceAtLeast(0L)
         )
     }
 
@@ -348,33 +390,50 @@ class RuleBasedLocalAIProvider : LocalAIProvider {
         return yearMatch?.groupValues?.get(1)
     }
 
-    private fun extractKeywords(
+    private fun extractValidatedKeywords(
         originalFileName: String,
         kind: DocumentKind,
         fields: List<ExtractedField>,
         pages: List<AiPageInput>
-    ): List<String> {
-        val keywords = LinkedHashSet<String>()
+    ): List<ValidatedKeyword> {
+        val candidates = mutableListOf<ValidatedKeyword>()
+        val sample = buildBoundedSample(pages, MAX_KEYWORD_CHARS)
         if (kind != DocumentKind.OTHER) {
-            kind.label.split(" ").filter { it.length >= 3 }.forEach { keywords.add(it) }
-            keywords.add(kind.defaultCategoryName)
+            candidates.add(
+                ValidatedKeyword(
+                    keyword = kind.label,
+                    keywordType = KeywordType.DOCUMENT_TYPE,
+                    relevanceScore = 0.94f
+                )
+            )
         }
         // High-signal values from structured fields (entities & reference numbers)
         val keyFieldPriority = setOf(
             "seller_name", "buyer_name", "service_provider", "bank_name", "issuing_authority",
-            "invoice_number", "consumer_number", "certificate_number", "reference_number", "gstin"
+            "invoice_number", "consumer_number", "certificate_number", "reference_number", "gstin",
+            "total_amount", "amount_payable"
         )
         for (f in fields) {
-            if (f.fieldName in keyFieldPriority && !f.fieldValue.isNullOrBlank()) {
-                keywords.add(f.fieldValue.trim().take(28))
+            val v = f.fieldValue?.trim()?.take(36)
+            if (f.fieldName in keyFieldPriority && !v.isNullOrBlank()) {
+                val type = when {
+                    f.fieldName.contains("amount") -> KeywordType.AMOUNT
+                    f.fieldName.contains("name") || f.fieldName == "service_provider" || f.fieldName == "issuing_authority" -> KeywordType.ENTITY
+                    else -> KeywordType.TOPIC
+                }
+                candidates.add(
+                    ValidatedKeyword(
+                        keyword = v,
+                        keywordType = type,
+                        relevanceScore = if (type == KeywordType.ENTITY) 0.95f else 0.88f
+                    )
+                )
             }
         }
-        // Frequency scan over bounded page chunks
+        // Frequency scan over bounded page text only (avoid echoing noisy camera filenames)
         val freq = HashMap<String, Int>()
-        val sample = buildBoundedSample(pages, MAX_KEYWORD_CHARS)
-        Regex("""[A-Za-z][A-Za-z0-9]{2,22}""").findAll("$originalFileName $sample").forEach { m ->
-            val raw = m.value
-            val lower = raw.lowercase(Locale.ROOT)
+        Regex("""[A-Za-z][A-Za-z0-9]{2,22}""").findAll(sample).forEach { m ->
+            val lower = m.value.lowercase(Locale.ROOT)
             if (lower in stopWords || lower.all(Char::isDigit)) return@forEach
             if (lower.startsWith("img") || lower.startsWith("dsc") || lower == "pdf") return@forEach
             freq[lower] = (freq[lower] ?: 0) + 1
@@ -386,17 +445,32 @@ class RuleBasedLocalAIProvider : LocalAIProvider {
         }
         val ranked = freq.entries
             .sortedWith(compareByDescending<Map.Entry<String, Int>> { it.value }.thenBy { it.key })
-            .map { it.key }
-        for (token in ranked) {
-            if (keywords.size >= 12) break
+            .take(20)
+        for ((rank, entry) in ranked.withIndex()) {
+            val token = entry.key
             val display = if (token.firstOrNull()?.isLowerCase() == true) {
                 token.replaceFirstChar { it.titlecase(Locale.ROOT) }
             } else token
-            if (keywords.none { it.equals(display, ignoreCase = true) }) {
-                keywords.add(display)
-            }
+            val score = (0.78f - (rank * 0.02f)).coerceIn(0.42f, 0.78f)
+            candidates.add(
+                ValidatedKeyword(
+                    keyword = display,
+                    keywordType = KeywordType.TOPIC,
+                    relevanceScore = score
+                )
+            )
         }
-        return keywords.take(15).toList()
+        val grounding = buildString {
+            append(kind.label).append(' ')
+            fields.forEach { if (!it.fieldValue.isNullOrBlank()) append(it.fieldValue).append(' ') }
+            append(sample)
+        }
+        return KeywordRelevanceValidator.validate(
+            candidates = candidates,
+            originalFileName = originalFileName,
+            groundingCorpus = grounding,
+            maxKeywords = 15
+        )
     }
 
     private fun buildGroundedSummary(

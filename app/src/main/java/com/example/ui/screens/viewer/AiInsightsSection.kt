@@ -20,14 +20,18 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.CloudDone
 import androidx.compose.material.icons.outlined.CloudOff
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.ImageSearch
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Verified
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -38,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -54,18 +59,24 @@ import androidx.compose.ui.unit.dp
 import com.example.domain.intelligence.CloudConsentPayload
 import com.example.domain.model.AiAnalysisStatus
 import com.example.domain.model.Category
+import com.example.domain.model.CloudSyncStatus
 import com.example.domain.model.DetectedLanguage
 import com.example.domain.model.DocumentDetail
 import com.example.domain.model.DocumentKind
 import com.example.domain.model.ExtractedField
 import com.example.domain.model.FieldVerificationStatus
+import com.example.domain.model.VisualAnalysisEntry
+import com.example.ui.util.formatFileSize
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun AiInsightsCard(
     detail: DocumentDetail,
     categories: List<Category>,
+    isCloudBusy: Boolean = false,
+    isSignedIn: Boolean = false,
     onSaveGeneratedTitle: (String, Boolean) -> Unit,
+    onSaveUserDescription: (String) -> Unit,
     onChangeDocumentType: (DocumentKind) -> Unit,
     onChangeCategory: (String) -> Unit,
     onEditField: (ExtractedField) -> Unit,
@@ -73,11 +84,14 @@ fun AiInsightsCard(
     onJumpToSourcePage: (Int) -> Unit,
     onRegenerateLocal: () -> Unit,
     onRequestCloudAi: () -> Unit,
+    onSyncToCloud: () -> Unit,
+    onToggleDatasetConsent: (Boolean) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val bundle = detail.intelligenceBundle
     val intel = bundle.intelligence
     var showTitleDialog by remember { mutableStateOf(false) }
+    var showDescriptionDialog by remember { mutableStateOf(false) }
     var showTypeDialog by remember { mutableStateOf(false) }
     var showCategoryDialog by remember { mutableStateOf(false) }
 
@@ -117,7 +131,7 @@ fun AiInsightsCard(
                         modifier = Modifier.size(20.dp)
                     )
                     Text(
-                        text = "AI Insights",
+                        text = "Multimodal AI Insights",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
@@ -130,7 +144,7 @@ fun AiInsightsCard(
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 Spacer(modifier = Modifier.height(6.dp))
                 Text(
-                    text = "Analyzing extracted pages locally on this device…",
+                    text = "Analyzing content and structure…",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -139,20 +153,35 @@ fun AiInsightsCard(
             if (intel == null) {
                 Spacer(modifier = Modifier.height(10.dp))
                 Text(
-                    text = "No automatic understanding stored yet. Run local AI analysis to classify this document, generate a title, extract key fields, and create a grounded summary.",
+                    text = "No AI understanding stored yet. Analyze locally offline, or use optional Gemini Multimodal AI with your explicit consent to understand images, diagrams, and documents together.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Button(
-                    onClick = onRegenerateLocal,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("ai_run_analysis_button")
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text("Analyze document locally")
+                    Button(
+                        onClick = onRegenerateLocal,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_run_analysis_button")
+                    ) {
+                        Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Local AI")
+                    }
+                    OutlinedButton(
+                        onClick = onRequestCloudAi,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_cloud_initial_button")
+                    ) {
+                        Icon(Icons.Outlined.ImageSearch, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Cloud AI")
+                    }
                 }
                 return@Column
             }
@@ -163,8 +192,9 @@ fun AiInsightsCard(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SmallMetaChip(
-                    label = if (intel.aiProvider == "LOCAL_RULE_ENGINE") "On-device AI" else intel.aiProvider
+                    label = if (intel.isCloudGenerated) "Cloud AI (Gemini)" else "Local AI"
                 )
+                SmallMetaChip(label = intel.contentType.label)
                 intel.overallConfidence?.let { conf ->
                     val pct = (conf * 100).toInt().coerceIn(0, 100)
                     SmallMetaChip(
@@ -174,6 +204,9 @@ fun AiInsightsCard(
                 }
                 if (intel.detectedLanguage != DetectedLanguage.UNKNOWN) {
                     SmallMetaChip(label = intel.detectedLanguage.label)
+                }
+                if (intel.cloudSyncStatus == CloudSyncStatus.SYNCED) {
+                    SmallMetaChip(label = "Cloud synced")
                 }
             }
 
@@ -248,6 +281,13 @@ fun AiInsightsCard(
                         style = MaterialTheme.typography.titleSmall,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                    if (!intel.mainSubject.isNullOrBlank()) {
+                        Text(
+                            text = "Subject: ${intel.mainSubject}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     Text(
                         text = "Original file: ${detail.document.originalFileName}",
                         style = MaterialTheme.typography.labelSmall,
@@ -269,33 +309,60 @@ fun AiInsightsCard(
             }
 
             Spacer(modifier = Modifier.height(10.dp))
-            // Document Type & Category (kept strictly distinct!)
+            val isPurePhoto = intel.contentType.isVisualOnly && intel.documentType == DocumentKind.OTHER
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Surface(
-                    onClick = { showTypeDialog = true },
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("ai_change_type_button")
-                ) {
-                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
-                        Text(
-                            text = if (intel.documentTypeUserEdited) "Document type · edited" else "Document type",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                        Text(
-                            text = intel.documentType.label,
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                if (!isPurePhoto) {
+                    Surface(
+                        onClick = { showTypeDialog = true },
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_change_type_button")
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                text = if (intel.documentTypeUserEdited) "Document type · edited" else "Document type",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = intel.documentType.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    Surface(
+                        onClick = { showTypeDialog = true },
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("ai_change_type_button")
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                            Text(
+                                text = "Content type",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = intel.contentType.label,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
                     }
                 }
                 Surface(
@@ -324,24 +391,73 @@ fun AiInsightsCard(
                 }
             }
 
-            if (intel.summary.isNotBlank()) {
+            // Grounded Description (editable by user!)
+            val shownDescription = intel.effectiveDescription
+            if (shownDescription.isNotBlank()) {
                 Spacer(modifier = Modifier.height(12.dp))
-                Text(
-                    text = "Summary",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (!intel.userCorrectedDescription.isNullOrBlank()) "Description (user edited)" else "Description",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    IconButton(
+                        onClick = { showDescriptionDialog = true },
+                        modifier = Modifier.testTag("ai_edit_description_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Edit,
+                            contentDescription = "Edit description",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
                 Surface(
                     shape = MaterialTheme.shapes.small,
                     color = MaterialTheme.colorScheme.surfaceContainerLow
                 ) {
                     Text(
-                        text = intel.summary,
+                        text = shownDescription,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.padding(10.dp)
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp)
                     )
+                }
+            }
+
+            // Page-level Visual Understanding
+            if (bundle.visualAnalyses.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ImageSearch,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "Visual understanding",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    bundle.visualAnalyses.forEach { entry ->
+                        VisualAnalysisRow(
+                            entry = entry,
+                            onJumpToPage = onJumpToSourcePage
+                        )
+                    }
                 }
             }
 
@@ -349,7 +465,7 @@ fun AiInsightsCard(
             if (bundle.fields.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
-                    text = "Extracted fields",
+                    text = if (isPurePhoto) "Visual attributes" else "Extracted fields",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -366,7 +482,7 @@ fun AiInsightsCard(
                 }
             }
 
-            // Keywords
+            // Validated Keywords
             if (bundle.keywords.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(14.dp))
                 Text(
@@ -379,8 +495,14 @@ fun AiInsightsCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    bundle.keywords.forEach { kw ->
-                        SmallMetaChip(label = kw)
+                    if (bundle.validatedKeywords.isNotEmpty()) {
+                        bundle.validatedKeywords.forEach { kw ->
+                            SmallMetaChip(label = kw.keyword)
+                        }
+                    } else {
+                        bundle.keywords.forEach { kw ->
+                            SmallMetaChip(label = kw)
+                        }
                     }
                 }
             }
@@ -398,7 +520,7 @@ fun AiInsightsCard(
                 ) {
                     Icon(Icons.Outlined.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(if (status == AiAnalysisStatus.FAILED) "Retry AI" else "Regenerate")
+                    Text(if (status == AiAnalysisStatus.FAILED) "Retry Local" else "Local AI")
                 }
                 OutlinedButton(
                     onClick = onRequestCloudAi,
@@ -406,14 +528,109 @@ fun AiInsightsCard(
                         .weight(1f)
                         .testTag("ai_cloud_optional_button")
                 ) {
-                    Icon(Icons.Outlined.CloudOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Icon(Icons.Outlined.ImageSearch, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Cloud AI")
+                    Text("Cloud Gemini")
                 }
             }
-            Spacer(modifier = Modifier.height(4.dp))
+
+            Spacer(modifier = Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Spacer(modifier = Modifier.height(10.dp))
+
+            // Cloud Metadata Sync (strictly optional, never uploads original files!)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (intel.cloudSyncStatus == CloudSyncStatus.SYNCED) {
+                            "Synced to your private Cloud DB"
+                        } else {
+                            "Sync metadata to Cloud DB"
+                        },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = if (isSignedIn) {
+                            "Stores structured tags, description & logs only. Original file stays on this phone."
+                        } else {
+                            "Sign in with Google to save structured metadata in your private Firestore database."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                FilledTonalButton(
+                    onClick = onSyncToCloud,
+                    enabled = !isCloudBusy,
+                    modifier = Modifier.testTag("ai_sync_cloud_button")
+                ) {
+                    if (isCloudBusy) {
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                    } else {
+                        Icon(
+                            imageVector = if (intel.cloudSyncStatus == CloudSyncStatus.SYNCED) {
+                                Icons.Outlined.CloudDone
+                            } else {
+                                Icons.Outlined.CloudUpload
+                            },
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(if (intel.cloudSyncStatus == CloudSyncStatus.SYNCED) "Re-sync" else "Sync")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            // Explicit Opt-in Consented Dataset Contribution
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Contribute to Dataset",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (intel.datasetConsent) {
+                                "Consented · isolated example saved. Turn off anytime to withdraw & delete."
+                            } else {
+                                "Optional opt-in only. Private documents are never enrolled automatically."
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = intel.datasetConsent,
+                        onCheckedChange = onToggleDatasetConsent,
+                        enabled = !isCloudBusy,
+                        modifier = Modifier.testTag("ai_dataset_consent_switch")
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = "Regenerating keeps all user-verified and user-edited values intact.",
+                text = "Regenerating keeps all user-verified fields, title, category, description, and consent intact.",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -428,6 +645,17 @@ fun AiInsightsCard(
                 onSaveGeneratedTitle(updated, applyToDoc)
             },
             onDismiss = { showTitleDialog = false }
+        )
+    }
+
+    if (showDescriptionDialog && intel != null) {
+        EditDescriptionDialog(
+            initialDescription = intel.effectiveDescription,
+            onSave = { updated ->
+                showDescriptionDialog = false
+                onSaveUserDescription(updated)
+            },
+            onDismiss = { showDescriptionDialog = false }
         )
     }
 
@@ -452,6 +680,79 @@ fun AiInsightsCard(
             },
             onDismiss = { showCategoryDialog = false }
         )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun VisualAnalysisRow(
+    entry: VisualAnalysisEntry,
+    onJumpToPage: (Int) -> Unit
+) {
+    Surface(
+        shape = MaterialTheme.shapes.small,
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
+    ) {
+        Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = entry.mainSubject,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    onClick = { onJumpToPage(entry.pageNumber) },
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer
+                ) {
+                    Text(
+                        text = "View p.${entry.pageNumber}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            if (entry.visualDescription.isNotBlank()) {
+                Text(
+                    text = entry.visualDescription,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            if (entry.detectedObjects.isNotEmpty()) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    entry.detectedObjects.forEach { obj ->
+                        SmallMetaChip(label = obj)
+                    }
+                }
+            }
+            if (!entry.visibleText.isNullOrBlank()) {
+                Text(
+                    text = "Visible text: \"${entry.visibleText}\"",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                entry.sceneType?.let { SmallMetaChip(label = "Scene: $it") }
+                entry.confidence?.let { conf ->
+                    val pct = (conf * 100).toInt().coerceIn(0, 100)
+                    SmallMetaChip(label = "$pct%", isWarning = pct < 50)
+                }
+            }
+        }
     }
 }
 
@@ -492,7 +793,7 @@ private fun ExtractedFieldRow(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Text(
-                        text = field.fieldValue ?: "Not found in document",
+                        text = field.fieldValue ?: "Not found in content",
                         style = MaterialTheme.typography.bodyMedium.copy(
                             fontWeight = if (field.fieldValue != null) FontWeight.Medium else FontWeight.Normal
                         ),
@@ -686,6 +987,48 @@ fun EditExtractedFieldDialog(
 }
 
 @Composable
+private fun EditDescriptionDialog(
+    initialDescription: String,
+    onSave: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var text by remember(initialDescription) { mutableStateOf(initialDescription) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Edit description") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Your correction is protected from future AI regenerations and is used if you choose to contribute this example to your dataset.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    minLines = 3,
+                    maxLines = 8,
+                    label = { Text("Description") },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("ai_edit_description_input")
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(text) },
+                enabled = text.trim().isNotEmpty(),
+                modifier = Modifier.testTag("ai_edit_description_save_button")
+            ) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
 private fun EditGeneratedTitleDialog(
     initialTitle: String,
     onSave: (String, Boolean) -> Unit,
@@ -706,7 +1049,7 @@ private fun EditGeneratedTitleDialog(
                 OutlinedTextField(
                     value = title,
                     onValueChange = { title = it },
-                    label = { Text("Document title") },
+                    label = { Text("Title") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
@@ -819,7 +1162,7 @@ fun CloudConsentDialog(
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Optional Cloud AI Permission") },
+        title = { Text("Cloud Multimodal AI Permission") },
         text = {
             Column(
                 modifier = Modifier
@@ -828,32 +1171,75 @@ fun CloudConsentDialog(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "DocVault never uploads documents automatically and never uploads your original PDF file. Below is the exact extracted text excerpt (${payload.totalCharacters} chars from page(s) ${payload.includedPages.joinToString(", ")}) that would be shared:",
+                    text = payload.contentSummaryNote.ifBlank {
+                        "DocVault never uploads files automatically. Your original file stays private on this device."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Provider: ${payload.providerName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "Images: ${payload.imageCount} downscaled preview(s) · Page(s): ${payload.includedPages.joinToString(", ").ifBlank { "1" }}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                        Text(
+                            text = "Text excerpt: ${payload.totalCharacters} chars · Est. payload: ${formatFileSize(payload.estimatedBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                        )
+                    }
+                }
                 if (!cloudAvailable && !unavailableReason.isNullOrBlank()) {
                     Surface(
                         shape = MaterialTheme.shapes.small,
                         color = MaterialTheme.colorScheme.secondaryContainer
                     ) {
+                        Row(
+                            modifier = Modifier.padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Outlined.CloudOff, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = unavailableReason,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer
+                            )
+                        }
+                    }
+                }
+                if (payload.excerptPreview.isNotBlank()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
                         Text(
-                            text = unavailableReason,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            text = payload.excerptPreview,
+                            style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(10.dp)
                         )
                     }
-                }
-                Surface(
-                    shape = MaterialTheme.shapes.small,
-                    color = MaterialTheme.colorScheme.surfaceContainerLow,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                ) {
+                } else {
                     Text(
-                        text = payload.excerptPreview.ifBlank { "(No extracted text available)" },
+                        text = "(No extracted text yet — only the downscaled image preview will be analyzed by Gemini vision.)",
                         style = MaterialTheme.typography.labelSmall,
-                        modifier = Modifier.padding(10.dp)
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
@@ -864,7 +1250,7 @@ fun CloudConsentDialog(
                 enabled = cloudAvailable,
                 modifier = Modifier.testTag("ai_cloud_consent_approve_button")
             ) {
-                Text("Allow once")
+                Text("Approve & Analyze")
             }
         },
         dismissButton = {
@@ -872,7 +1258,7 @@ fun CloudConsentDialog(
                 onClick = onDismiss,
                 modifier = Modifier.testTag("ai_cloud_consent_cancel_button")
             ) {
-                Text(if (cloudAvailable) "Cancel" else "Keep Local")
+                Text("Keep Local")
             }
         }
     )

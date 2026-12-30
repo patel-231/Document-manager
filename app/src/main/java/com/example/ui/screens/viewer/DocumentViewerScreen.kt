@@ -271,9 +271,12 @@ fun DocumentViewerScreen(
                     2 -> DetailsTab(
                         detail = detail,
                         categories = state.categories,
+                        isCloudBusy = state.isCloudBusy,
+                        isSignedIn = state.cloudAccount.isSignedIn,
                         onSaveTitleAndCategory = viewModel::saveTitleAndCategory,
                         onSaveNotes = viewModel::saveNotes,
                         onSaveGeneratedTitle = viewModel::saveGeneratedTitle,
+                        onSaveUserDescription = viewModel::saveUserDescription,
                         onChangeDocumentType = viewModel::updateDocumentType,
                         onChangeIntelligenceCategory = viewModel::updateIntelligenceCategory,
                         onEditField = { editingField = it },
@@ -283,7 +286,9 @@ fun DocumentViewerScreen(
                             selectedTab = 0
                         },
                         onRegenerateAi = viewModel::reAnalyzeLocal,
-                        onRequestCloudAi = viewModel::openCloudConsentPreview
+                        onRequestCloudAi = viewModel::openCloudConsentPreview,
+                        onSyncToCloud = { viewModel.syncMetadataToCloud(context) },
+                        onToggleDatasetConsent = { optIn -> viewModel.toggleDatasetConsent(context, optIn) }
                     )
                 }
             }
@@ -979,16 +984,21 @@ private fun ExtractedTextTab(
 private fun DetailsTab(
     detail: DocumentDetail,
     categories: List<Category>,
+    isCloudBusy: Boolean,
+    isSignedIn: Boolean,
     onSaveTitleAndCategory: (String, String) -> Unit,
     onSaveNotes: (String) -> Unit,
     onSaveGeneratedTitle: (String, Boolean) -> Unit,
+    onSaveUserDescription: (String) -> Unit,
     onChangeDocumentType: (com.example.domain.model.DocumentKind) -> Unit,
     onChangeIntelligenceCategory: (String) -> Unit,
     onEditField: (com.example.domain.model.ExtractedField) -> Unit,
     onVerifyField: (String) -> Unit,
     onJumpToSourcePage: (Int) -> Unit,
     onRegenerateAi: () -> Unit,
-    onRequestCloudAi: () -> Unit
+    onRequestCloudAi: () -> Unit,
+    onSyncToCloud: () -> Unit,
+    onToggleDatasetConsent: (Boolean) -> Unit
 ) {
     val doc = detail.document
     val meta = detail.metadata
@@ -1008,19 +1018,24 @@ private fun DetailsTab(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Phase 3A Automatic AI Document Intelligence
+            // Multimodal AI Document & Visual Intelligence
             item {
                 AiInsightsCard(
                     detail = detail,
                     categories = categories,
+                    isCloudBusy = isCloudBusy,
+                    isSignedIn = isSignedIn,
                     onSaveGeneratedTitle = onSaveGeneratedTitle,
+                    onSaveUserDescription = onSaveUserDescription,
                     onChangeDocumentType = onChangeDocumentType,
                     onChangeCategory = onChangeIntelligenceCategory,
                     onEditField = onEditField,
                     onVerifyField = onVerifyField,
                     onJumpToSourcePage = onJumpToSourcePage,
                     onRegenerateLocal = onRegenerateAi,
-                    onRequestCloudAi = onRequestCloudAi
+                    onRequestCloudAi = onRequestCloudAi,
+                    onSyncToCloud = onSyncToCloud,
+                    onToggleDatasetConsent = onToggleDatasetConsent
                 )
             }
 

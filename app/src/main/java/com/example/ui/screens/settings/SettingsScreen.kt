@@ -76,11 +76,13 @@ fun SettingsScreen(
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val context = androidx.compose.ui.platform.LocalContext.current
 
     var pendingExportUri by remember { mutableStateOf<Uri?>(null) }
     var pendingRestoreUri by remember { mutableStateOf<Uri?>(null) }
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
+    var showDeleteDatasetConfirm by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -185,10 +187,72 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "No accounts, no cloud uploads, no external AI APIs, and zero broad storage permissions. Originals stay inside private app storage and are never modified.",
+                                text = "Originals stay inside private app storage and are never uploaded automatically. Optional Cloud Gemini vision and Cloud Database sync only run when you explicitly opt in.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                             )
+                        }
+                    }
+                }
+            }
+
+            // Cloud Database & Consented Dataset
+            item {
+                SettingsCard(title = "Cloud Database & Dataset") {
+                    Text(
+                        text = if (state.cloudAccount.isSignedIn) {
+                            "Signed in as ${state.cloudAccount.email ?: state.cloudAccount.displayName ?: "Google Account"}"
+                        } else {
+                            "Not signed in. Local vault works offline without an account; sign in with Google to sync structured metadata or manage consented dataset examples."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "Consented dataset examples on this device: ${state.consentedDatasetCount}",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Only items where you explicitly enable \"Contribute to Dataset\" are saved separately for future evaluation. Original PDFs/images are never enrolled.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    if (state.cloudAccount.isSignedIn) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            OutlinedButton(
+                                onClick = { showDeleteDatasetConfirm = true },
+                                enabled = !state.isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_delete_cloud_dataset_button")
+                            ) {
+                                Text("Delete Dataset")
+                            }
+                            FilledTonalButton(
+                                onClick = { viewModel.signOutGoogle(context) },
+                                enabled = !state.isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_google_sign_out_button")
+                            ) {
+                                Text("Sign out")
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = { viewModel.signInWithGoogle(context) },
+                            enabled = !state.isBusy,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("settings_google_sign_in_button")
+                        ) {
+                            Text("Sign in with Google")
                         }
                     }
                 }
@@ -750,6 +814,31 @@ fun SettingsScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showClearConfirmDialog = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showDeleteDatasetConfirm) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDatasetConfirm = false },
+            title = { Text("Delete all cloud dataset examples?") },
+            text = {
+                Text("This removes all explicitly consented examples stored under your Google account in Cloud Firestore. Your local documents stay untouched.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showDeleteDatasetConfirm = false
+                        viewModel.deleteAllCloudDatasetExamples()
+                    }
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDatasetConfirm = false }) {
                     Text("Cancel")
                 }
             }

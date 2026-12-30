@@ -1,15 +1,20 @@
 package com.example.ui.screens.viewer
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
+import com.example.data.cloud.CloudAccountState
+import com.example.data.cloud.CloudIntelligenceRepository
 import com.example.domain.intelligence.CloudAIProvider
 import com.example.domain.intelligence.CloudConsentPayload
 import com.example.domain.model.Category
+import com.example.domain.model.CloudSyncStatus
 import com.example.domain.model.DocumentDetail
 import com.example.domain.model.DocumentKind
 import com.example.domain.repository.DocumentRepository
 import com.example.domain.storage.FileStorageManager
+import com.example.firebase.GoogleAuthHelper
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -23,49 +28,69 @@ data class ViewerUiState(
     val categories: List<Category> = emptyList(),
     val originalFile: File? = null,
     val isLoading: Boolean = true,
+    val isCloudBusy: Boolean = false,
     val feedbackMessage: String? = null,
     val deleted: Boolean = false,
     val cloudConsentPayload: CloudConsentPayload? = null,
     val cloudAiAvailable: Boolean = false,
-    val cloudAiUnavailableReason: String? = null
+    val cloudAiUnavailableReason: String? = null,
+    val cloudAccount: CloudAccountState = CloudAccountState()
 )
 
 class DocumentViewerViewModel(
     private val documentId: String,
     private val repository: DocumentRepository,
     private val storageManager: FileStorageManager,
-    private val cloudAIProvider: CloudAIProvider? = null
+    private val cloudAIProvider: CloudAIProvider? = null,
+    private val cloudRepository: CloudIntelligenceRepository? = null
 ) : ViewModel() {
 
     private val feedbackMessage = MutableStateFlow<String?>(null)
     private val deleted = MutableStateFlow(false)
     private val cloudConsentPayload = MutableStateFlow<CloudConsentPayload?>(null)
+    private val isCloudBusy = MutableStateFlow(false)
+    private val fallbackAccount = MutableStateFlow(CloudAccountState())
 
     val uiState: StateFlow<ViewerUiState> = combine(
-        repository.observeDocumentDetail(documentId),
-        repository.categories,
-        feedbackMessage,
-        deleted,
-        cloudConsentPayload
-    ) { detail, categories, msg, isDeleted, consent ->
-        val file = detail?.let {
+        combine(
+            repository.observeDocumentDetail(documentId),
+            repository.categories,
+            feedbackMessage,
+            deleted
+        ) { detail, categories, msg, isDeleted ->
+            ViewerCore(detail, categories, msg, isDeleted)
+        },
+        cloudConsentPayload,
+        isCloudBusy,
+        cloudRepository?.accountState ?: fallbackAccount
+    ) { core, consent, cloudBusy, account ->
+        val file = core.detail?.let {
             runCatching { storageManager.getFile(it.document.storedRelativePath) }.getOrNull()
         }
         ViewerUiState(
-            detail = detail,
-            categories = categories,
+            detail = core.detail,
+            categories = core.categories,
             originalFile = file,
             isLoading = false,
-            feedbackMessage = msg,
-            deleted = isDeleted,
+            isCloudBusy = cloudBusy,
+            feedbackMessage = core.msg,
+            deleted = core.isDeleted,
             cloudConsentPayload = consent,
             cloudAiAvailable = cloudAIProvider?.isAvailable == true,
-            cloudAiUnavailableReason = cloudAIProvider?.unavailableReason
+            cloudAiUnavailableReason = cloudAIProvider?.unavailableReason,
+            cloudAccount = account
         )
     }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
         initialValue = ViewerUiState()
+    )
+
+    private data class ViewerCore(
+        val detail: DocumentDetail?,
+        val categories: List<Category>,
+        val msg: String?,
+        val isDeleted: Boolean
     )
 
     fun saveTitleAndCategory(title: String, categoryId: String) {
@@ -93,6 +118,13 @@ class DocumentViewerViewModel(
         viewModelScope.launch {
             repository.saveGeneratedTitle(documentId, newTitle, applyAsDisplayTitle)
             feedbackMessage.value = "Generated title saved (original filename unchanged)."
+        }
+    }
+
+    fun saveUserDescription(newDescription: String) {
+        viewModelScope.launch {
+            repository.saveUserDescription(documentId, newDescription)
+            feedbackMessage.value = "Description saved. Protected from future AI overwrites."
         }
     }
 
@@ -150,7 +182,91 @@ class DocumentViewerViewModel(
                 return@launch
             }
             repository.reAnalyzeDocument(documentId, preferCloudWithConsent = true)
-            feedbackMessage.value = "Cloud analysis queued with your one-time consent."
+            feedbackMessage.value = "Gemini multimodal analysis queued with your one-time consent."
+        }
+    }
+
+    fun syncMetadataToCloud(context: Context) {
+        val cloudRepo = cloudRepository ?: run {
+            feedbackMessage.value = "Cloud Database is unavailable in this build."
+            return
+        }
+        val detail = uiState.value.detail ?: return
+        viewModelScope.launch {
+            isCloudBusy.value = true
+            try {
+                if (!cloudRepo.accountState.value.isSignedIn) {
+                    val signInRes = GoogleAuthHelper.signInInteractive(context)
+                    if (signInRes.isFailure) {
+                        feedbackMessage.value = signInRes.exceptionOrNull()?.message ?: "Sign-in cancelled."
+                        return@launch
+                    }
+                    cloudRepo.refreshAccountState()
+                }
+                val activeCatName = uiState.value.categories
+                    .firstOrNull { it.id == (detail.intelligenceBundle.intelligence?.categoryId ?: detail.document.categoryId) }
+                    ?.name ?: detail.document.categoryName
+                val res = cloudRepo.syncDocumentIntelligence(detail, activeCatName)
+                if (res.isSuccess) {
+                    repository.updateCloudSyncStatus(documentId, CloudSyncStatus.SYNCED)
+                    feedbackMessage.value = "Structured metadata synced to your private Cloud Database (original file stayed on-device)."
+                } else {
+                    repository.updateCloudSyncStatus(documentId, CloudSyncStatus.SYNC_ERROR)
+                    feedbackMessage.value = res.exceptionOrNull()?.message ?: "Cloud sync failed."
+                }
+            } finally {
+                isCloudBusy.value = false
+            }
+        }
+    }
+
+    fun toggleDatasetConsent(context: Context, optIn: Boolean) {
+        val cloudRepo = cloudRepository
+        val detail = uiState.value.detail ?: return
+        viewModelScope.launch {
+            isCloudBusy.value = true
+            try {
+                if (!optIn) {
+                    repository.setDatasetConsent(documentId, false)
+                    if (cloudRepo != null && cloudRepo.accountState.value.isSignedIn) {
+                        cloudRepo.deleteDatasetExample(documentId)
+                    }
+                    feedbackMessage.value = "Dataset consent withdrawn and cloud example removed."
+                    return@launch
+                }
+
+                if (cloudRepo == null) {
+                    repository.setDatasetConsent(documentId, true)
+                    feedbackMessage.value = "Marked for dataset locally (sign in via Settings to upload)."
+                    return@launch
+                }
+
+                if (!cloudRepo.accountState.value.isSignedIn) {
+                    val signInRes = GoogleAuthHelper.signInInteractive(context)
+                    if (signInRes.isFailure) {
+                        feedbackMessage.value = signInRes.exceptionOrNull()?.message ?: "Sign-in required to save dataset consent."
+                        return@launch
+                    }
+                    cloudRepo.refreshAccountState()
+                }
+
+                val activeCatName = uiState.value.categories
+                    .firstOrNull { it.id == (detail.intelligenceBundle.intelligence?.categoryId ?: detail.document.categoryId) }
+                    ?.name ?: detail.document.categoryName
+                val res = cloudRepo.saveDatasetExample(
+                    detail = detail,
+                    categoryName = activeCatName,
+                    consentGranted = true
+                )
+                if (res.isSuccess) {
+                    repository.setDatasetConsent(documentId, true)
+                    feedbackMessage.value = "Saved isolated example to your consented dataset (no original file uploaded)."
+                } else {
+                    feedbackMessage.value = res.exceptionOrNull()?.message ?: "Could not save dataset example."
+                }
+            } finally {
+                isCloudBusy.value = false
+            }
         }
     }
 
@@ -183,11 +299,14 @@ class DocumentViewerViewModel(
         private val documentId: String,
         private val repository: DocumentRepository,
         private val storageManager: FileStorageManager,
-        private val cloudAIProvider: CloudAIProvider? = null
+        private val cloudAIProvider: CloudAIProvider? = null,
+        private val cloudRepository: CloudIntelligenceRepository? = null
     ) : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <T : ViewModel> create(modelClass: Class<T>): T {
-            return DocumentViewerViewModel(documentId, repository, storageManager, cloudAIProvider) as T
+            return DocumentViewerViewModel(
+                documentId, repository, storageManager, cloudAIProvider, cloudRepository
+            ) as T
         }
     }
 }

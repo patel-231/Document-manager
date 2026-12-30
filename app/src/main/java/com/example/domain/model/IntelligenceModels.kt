@@ -58,7 +58,7 @@ enum class DetectedLanguage(val label: String) {
 
 enum class AiProviderMode(val label: String, val description: String) {
     LOCAL_ONLY("Local only", "Always analyze on-device offline. Never sends data off this phone."),
-    ASK_BEFORE_CLOUD("Ask before Cloud", "Use local AI by default. Ask explicit permission before any cloud call.");
+    ASK_BEFORE_CLOUD("Ask before Cloud", "Use local AI by default. Ask explicit permission before any Gemini cloud call.");
 
     companion object {
         fun fromStored(raw: String?): AiProviderMode =
@@ -67,7 +67,75 @@ enum class AiProviderMode(val label: String, val description: String) {
 }
 
 /**
- * Defines a single schema field relevant to a specific DocumentKind.
+ * Multimodal content type — strictly separated from DocumentKind and Category
+ * so sky/clock/building photographs are never forced into document types.
+ */
+enum class ContentType(
+    val label: String,
+    val defaultCategoryName: String,
+    val isVisualOnly: Boolean
+) {
+    SKY_PHOTO("Sky Photograph", "Photography", true),
+    CLOCK_PHOTO("Clock Photograph", "Photography", true),
+    NATURE_PHOTO("Nature Photograph", "Photography", true),
+    BUILDING_PHOTO("Building Photograph", "Photography", true),
+    PRODUCT_PHOTO("Product Photograph", "Personal", true),
+    PERSON_PHOTO("Person Photograph", "Personal", true),
+    SCREENSHOT("Screenshot", "Personal", true),
+    DIAGRAM("Diagram", "Education", true),
+    CHART("Chart / Graph", "Business", true),
+    MAP("Map", "Travel", true),
+    HANDWRITTEN_NOTE("Handwritten Note", "Personal", false),
+    DOCUMENT("Document", "General", false),
+    MIXED_PDF("Mixed PDF (Text + Visuals)", "General", false),
+    OTHER_IMAGE("Image", "Photography", true);
+
+    companion object {
+        fun fromStored(raw: String?): ContentType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: DOCUMENT
+    }
+}
+
+enum class KeywordType(val label: String) {
+    ENTITY("Entity"),
+    SUBJECT("Subject"),
+    VISUAL("Visual"),
+    TOPIC("Topic"),
+    DATE("Date"),
+    AMOUNT("Amount"),
+    DOCUMENT_TYPE("Type");
+
+    companion object {
+        fun fromStored(raw: String?): KeywordType =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: TOPIC
+    }
+}
+
+enum class DatasetReviewStatus(val label: String) {
+    PENDING("Pending review"),
+    APPROVED("Approved"),
+    REJECTED("Excluded");
+
+    companion object {
+        fun fromStored(raw: String?): DatasetReviewStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: PENDING
+    }
+}
+
+enum class CloudSyncStatus(val label: String) {
+    LOCAL_ONLY("Local only"),
+    SYNCED("Synced"),
+    PENDING_SYNC("Sync pending"),
+    SYNC_ERROR("Sync error");
+
+    companion object {
+        fun fromStored(raw: String?): CloudSyncStatus =
+            entries.firstOrNull { it.name.equals(raw, ignoreCase = true) } ?: LOCAL_ONLY
+    }
+}
+
+/**
+ * Defines a single schema field relevant to a specific DocumentKind or ContentType.
  */
 data class FieldSpec(
     val key: String,
@@ -78,7 +146,6 @@ data class FieldSpec(
 
 /**
  * Extensible document classification types — strictly separated from Category!
- * E.g. DocumentKind.PURCHASE_INVOICE typically belongs to Category "Business".
  */
 enum class DocumentKind(
     val label: String,
@@ -113,8 +180,8 @@ enum class DocumentKind(
 }
 
 /**
- * Extensible registry mapping each DocumentKind to its relevant extraction schema.
- * Ensures invoices get invoice fields, bills get bill fields, agreements get agreement fields, etc.
+ * Extensible registry mapping each DocumentKind or visual ContentType to its relevant extraction schema.
+ * Never forces invoice fields onto photographs.
  */
 object DocumentTypeRegistry {
     private val invoiceFields = listOf(
@@ -187,6 +254,14 @@ object DocumentTypeRegistry {
         FieldSpec("expiry_date", "Expiry date", isDate = true)
     )
 
+    val photographFields = listOf(
+        FieldSpec("main_subject", "Main subject"),
+        FieldSpec("visible_objects", "Visible objects"),
+        FieldSpec("scene_setting", "Scene / setting"),
+        FieldSpec("readable_detail", "Readable detail / time"),
+        FieldSpec("visual_attributes", "Visual attributes")
+    )
+
     private val genericFields = listOf(
         FieldSpec("organization", "Organization / issuer"),
         FieldSpec("reference_number", "Reference number"),
@@ -225,6 +300,14 @@ object DocumentTypeRegistry {
             DocumentKind.OTHER -> genericFields
         }
     }
+
+    fun fieldsForContent(contentType: ContentType, kind: DocumentKind): List<FieldSpec> {
+        return if (contentType.isVisualOnly && kind == DocumentKind.OTHER) {
+            photographFields
+        } else {
+            fieldsFor(kind)
+        }
+    }
 }
 
 data class DocumentIntelligence(
@@ -232,21 +315,36 @@ data class DocumentIntelligence(
     val documentId: String,
     val documentType: DocumentKind,
     val documentTypeUserEdited: Boolean = false,
+    val contentType: ContentType = ContentType.DOCUMENT,
+    val mainSubject: String? = null,
     val generatedTitle: String? = null,
     val generatedTitleUserEdited: Boolean = false,
     val categoryId: String? = null,
     val categoryUserEdited: Boolean = false,
     val summary: String = "",
+    val detailedDescription: String = "",
+    val userCorrectedDescription: String? = null,
     val processingStatus: AiAnalysisStatus = AiAnalysisStatus.WAITING,
     val overallConfidence: Float? = null,
     val detectedLanguage: DetectedLanguage = DetectedLanguage.UNKNOWN,
     val conflictNotes: String? = null,
     val aiProvider: String = "LOCAL_RULE_ENGINE",
     val modelVersion: String = "phase3a-local-1.0",
+    val datasetConsent: Boolean = false,
+    val datasetReviewStatus: DatasetReviewStatus = DatasetReviewStatus.PENDING,
+    val cloudSyncStatus: CloudSyncStatus = CloudSyncStatus.LOCAL_ONLY,
     val errorMessage: String? = null,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L
-)
+) {
+    val effectiveDescription: String
+        get() = userCorrectedDescription?.takeIf { it.isNotBlank() }
+            ?: detailedDescription.ifBlank { summary }
+
+    val isCloudGenerated: Boolean
+        get() = aiProvider.contains("CLOUD", ignoreCase = true) ||
+            aiProvider.contains("GEMINI", ignoreCase = true)
+}
 
 data class ExtractedField(
     val id: Long = 0L,
@@ -264,10 +362,45 @@ data class ExtractedField(
     val updatedAt: Long = 0L
 )
 
+data class VisualAnalysisEntry(
+    val id: Long = 0L,
+    val documentId: String,
+    val pageNumber: Int,
+    val mainSubject: String,
+    val visualDescription: String,
+    val detectedObjects: List<String> = emptyList(),
+    val sceneType: String? = null,
+    val visibleText: String? = null,
+    val confidence: Float? = null,
+    val providerId: String = "LOCAL_VISION_METADATA",
+    val modelVersion: String = "local-meta-1.0",
+    val createdAt: Long = 0L
+)
+
+data class ValidatedKeyword(
+    val keyword: String,
+    val keywordType: KeywordType = KeywordType.TOPIC,
+    val relevanceScore: Float = 0.7f
+)
+
+data class AiProcessingLog(
+    val id: Long = 0L,
+    val documentId: String,
+    val provider: String,
+    val model: String,
+    val processingStatus: AiAnalysisStatus,
+    val processingDurationMs: Long,
+    val errorCode: String? = null,
+    val createdAt: Long = 0L
+)
+
 data class DocumentIntelligenceBundle(
     val intelligence: DocumentIntelligence? = null,
     val fields: List<ExtractedField> = emptyList(),
-    val keywords: List<String> = emptyList()
+    val keywords: List<String> = emptyList(),
+    val validatedKeywords: List<ValidatedKeyword> = emptyList(),
+    val visualAnalyses: List<VisualAnalysisEntry> = emptyList(),
+    val processingLogs: List<AiProcessingLog> = emptyList()
 )
 
 data class ModelCompatibilityOption(

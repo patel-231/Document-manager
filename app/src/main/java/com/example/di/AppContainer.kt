@@ -2,10 +2,14 @@ package com.example.di
 
 import android.content.Context
 import com.example.data.backup.EncryptedBackupManager
+import com.example.data.cloud.CloudIntelligenceRepository
 import com.example.data.extraction.LocalDocumentTextExtractor
 import com.example.data.extraction.MlKitOcrEngine
 import com.example.data.intelligence.DeviceAiCapabilityInspector
 import com.example.data.intelligence.DocumentIntelligenceCoordinator
+import com.example.data.intelligence.FirebaseGeminiTextProvider
+import com.example.data.intelligence.FirebaseGeminiVisionProvider
+import com.example.data.intelligence.HonestLocalVisionProvider
 import com.example.data.local.DocVaultDatabase
 import com.example.data.preferences.SettingsPreferences
 import com.example.data.processing.LocalProcessingManager
@@ -17,16 +21,19 @@ import com.example.domain.extraction.DocumentTextExtractor
 import com.example.domain.extraction.RuleBasedMetadataAnalyzer
 import com.example.domain.intelligence.AIProviderManager
 import com.example.domain.intelligence.CloudAIProvider
-import com.example.domain.intelligence.LocalAIProvider
+import com.example.domain.intelligence.CloudTextAIProvider
+import com.example.domain.intelligence.CloudVisionProvider
+import com.example.domain.intelligence.LocalTextAIProvider
+import com.example.domain.intelligence.LocalVisionProvider
 import com.example.domain.intelligence.RuleBasedLocalAIProvider
-import com.example.domain.intelligence.UnconfiguredCloudAIProvider
 import com.example.domain.processing.ProcessingManager
 import com.example.domain.repository.DocumentRepository
 import com.example.domain.search.DocumentSearchEngine
 import com.example.domain.storage.FileStorageManager
 
 /**
- * Manual dependency container keeping all dependencies strictly local and offline by default.
+ * Manual dependency container keeping originals and processing local-first by default,
+ * while providing optional, consent-gated Gemini Multimodal AI & per-user Cloud Firestore sync.
  */
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -40,17 +47,29 @@ class AppContainer(context: Context) {
         LocalDocumentTextExtractor(ocrEngine = ocrEngine)
     }
 
-    val localAIProvider: LocalAIProvider by lazy { RuleBasedLocalAIProvider() }
-    val cloudAIProvider: CloudAIProvider by lazy { UnconfiguredCloudAIProvider() }
+    val localAIProvider: LocalTextAIProvider by lazy { RuleBasedLocalAIProvider() }
+    val localVisionProvider: LocalVisionProvider by lazy { HonestLocalVisionProvider() }
+    val cloudVisionProvider: CloudVisionProvider by lazy { FirebaseGeminiVisionProvider() }
+    val cloudTextProvider: CloudTextAIProvider by lazy { FirebaseGeminiTextProvider() }
+    val cloudAIProvider: CloudAIProvider get() = cloudVisionProvider
+
     val aiProviderManager: AIProviderManager by lazy {
         AIProviderManager(
             localProvider = localAIProvider,
-            cloudProvider = cloudAIProvider
+            localVisionProvider = localVisionProvider,
+            cloudVisionProvider = cloudVisionProvider,
+            cloudTextProvider = cloudTextProvider
         )
     }
+
+    val cloudIntelligenceRepository: CloudIntelligenceRepository by lazy {
+        CloudIntelligenceRepository(appContext)
+    }
+
     val deviceAiCapabilityInspector: DeviceAiCapabilityInspector by lazy {
         DeviceAiCapabilityInspector(appContext)
     }
+
     val intelligenceCoordinator: DocumentIntelligenceCoordinator by lazy {
         DocumentIntelligenceCoordinator(
             categoryDao = database.categoryDao(),
@@ -60,6 +79,9 @@ class AppContainer(context: Context) {
             intelligenceDao = database.documentIntelligenceDao(),
             extractedFieldDao = database.extractedFieldDao(),
             keywordDao = database.documentKeywordDao(),
+            visualAnalysisDao = database.visualAnalysisDao(),
+            processingLogDao = database.aiProcessingLogDao(),
+            storageManager = fileStorageManager,
             providerManager = aiProviderManager
         )
     }
@@ -102,6 +124,8 @@ class AppContainer(context: Context) {
             intelligenceDao = database.documentIntelligenceDao(),
             extractedFieldDao = database.extractedFieldDao(),
             keywordDao = database.documentKeywordDao(),
+            visualAnalysisDao = database.visualAnalysisDao(),
+            processingLogDao = database.aiProcessingLogDao(),
             intelligenceCoordinator = intelligenceCoordinator,
             storageManager = fileStorageManager,
             searchEngine = searchEngine,
