@@ -79,8 +79,15 @@ class DocumentViewerViewModel(
 
     fun reExtract() {
         viewModelScope.launch {
-            repository.reExtractDocument(documentId)
-            feedbackMessage.value = "Re-queued for local text extraction."
+            repository.reExtractDocument(documentId, enhancedHandwriting = false)
+            feedbackMessage.value = "Re-queued for safe low-memory extraction."
+        }
+    }
+
+    fun reExtractHandwriting() {
+        viewModelScope.launch {
+            repository.reExtractDocument(documentId, enhancedHandwriting = true)
+            feedbackMessage.value = "Queued for enhanced handwriting scan (multi-pass)."
         }
     }
 

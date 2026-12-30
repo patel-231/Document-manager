@@ -259,7 +259,8 @@ fun DocumentViewerScreen(
                         onEditPage = { pageNum, currentText ->
                             manualEditPage = pageNum to currentText
                         },
-                        onReExtract = viewModel::reExtract
+                        onReExtract = viewModel::reExtract,
+                        onReExtractHandwriting = viewModel::reExtractHandwriting
                     )
 
                     2 -> DetailsTab(
@@ -662,7 +663,8 @@ private fun ImageOriginalViewer(
 private fun ExtractedTextTab(
     detail: DocumentDetail,
     onEditPage: (pageNumber: Int, existingText: String) -> Unit,
-    onReExtract: () -> Unit
+    onReExtract: () -> Unit,
+    onReExtractHandwriting: () -> Unit
 ) {
     Box(
         modifier = Modifier.fillMaxSize(),
@@ -706,6 +708,29 @@ private fun ExtractedTextTab(
                             Text(
                                 text = detail.document.extractionNote,
                                 style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (detail.document.documentType == DocumentType.IMAGE) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            FilledTonalButton(
+                                onClick = onReExtractHandwriting,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("viewer_handwriting_scan_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Edit,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Handwriting scan (enhance & suppress lines)")
+                            }
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Removes shadows, flattens notebook paper, and suppresses ruled lines locally. Offline OCR still struggles with very messy cursive—tap Edit on any block to correct words.",
+                                style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }

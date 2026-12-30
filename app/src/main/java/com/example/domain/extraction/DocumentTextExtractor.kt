@@ -26,13 +26,14 @@ interface DocumentTextExtractor {
         file: File,
         mimeType: String,
         resumeFromPage: Int = 0,
+        enhancedHandwriting: Boolean = false,
         onPageCheckpoint: suspend (page: ExtractedPage, totalPages: Int) -> Unit = { _, _ -> },
         onProgress: (Float, String) -> Unit
     ): ExtractionResult
 }
 
 /**
- * Pluggable boundary for local OCR engines (bundled ML Kit on-device OCR in Phase 2).
+ * Pluggable boundary for local OCR engines (bundled ML Kit on-device OCR).
  */
 interface OcrEngine {
     val isAvailable: Boolean
@@ -43,10 +44,30 @@ interface OcrEngine {
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): List<ExtractedPage>
 
+    suspend fun recognizeImage(
+        file: File,
+        enhancedHandwriting: Boolean,
+        onProgress: (Float, String) -> Unit = { _, _ -> }
+    ): List<ExtractedPage> = recognizeText(file, "image/*", onProgress)
+
     suspend fun recognizePdfPage(
         file: File,
         pageNumberOneBased: Int
     ): ExtractedPage? = null
+
+    /**
+     * Single-session streaming PDF OCR that keeps PdfRenderer open once and emits each page
+     * immediately with gentle pacing so large scanned textbooks don't spike native memory.
+     * Returns pair of (totalPdfPages, processedPagesCount).
+     */
+    suspend fun recognizePdfPagesStreaming(
+        file: File,
+        resumeFromPage: Int,
+        maxPages: Int,
+        paceDelayMs: Long,
+        onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
+        onProgress: (Float, String) -> Unit
+    ): Pair<Int, Int>? = null
 }
 
 interface DocumentMetadataAnalyzer {

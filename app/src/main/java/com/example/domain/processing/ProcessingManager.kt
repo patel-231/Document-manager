@@ -12,7 +12,12 @@ interface ProcessingManager {
     val activeJobs: Flow<List<ProcessingJob>>
     val queueSummary: Flow<ProcessingQueueSummary>
 
-    suspend fun enqueueExtraction(documentId: String, documentTitle: String, batchId: String? = null)
+    suspend fun enqueueExtraction(
+        documentId: String,
+        documentTitle: String,
+        batchId: String? = null,
+        enhancedHandwriting: Boolean = false
+    )
     suspend fun cancelJob(jobId: String)
     suspend fun cancelAll()
     suspend fun retryJob(jobId: String)

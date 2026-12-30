@@ -14,9 +14,9 @@ import java.io.File
 import kotlin.coroutines.coroutineContext
 
 /**
- * Coordinates safe, offline, checkpointed extraction for:
- * - PDFs (embedded text first, per-page OCR fallback only when a page lacks selectable text)
- * - Images (EXIF-aware on-device ML Kit OCR + metadata)
+ * Coordinates safe, offline, low-memory, checkpointed extraction for:
+ * - Large PDFs (streaming RandomAccessFile embedded text first, then single-session paced OCR)
+ * - Images (multi-pass EXIF-aware shadow-removed & ruled-line-suppressed on-device OCR)
  * - DOCX & XLSX Office XML archives (streaming ZipInputStream + XmlPullParser)
  */
 class LocalDocumentTextExtractor(
@@ -31,19 +31,25 @@ class LocalDocumentTextExtractor(
         file: File,
         mimeType: String,
         resumeFromPage: Int,
+        enhancedHandwriting: Boolean,
         onPageCheckpoint: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
         onProgress: (Float, String) -> Unit
     ): ExtractionResult = withContext(Dispatchers.IO) {
         try {
             when (DocumentType.fromMime(mimeType)) {
-                DocumentType.PDF -> extractPdfIncremental(file, resumeFromPage, onPageCheckpoint, onProgress)
+                DocumentType.PDF -> extractPdfStreaming(file, resumeFromPage, onPageCheckpoint, onProgress)
 
                 DocumentType.IMAGE -> {
                     val info = imageExtractor.extract(file, onProgress)
                     if (ocrEngine?.isAvailable == true) {
                         coroutineContext.ensureActive()
-                        onProgress(0.55f, "Running ${ocrEngine.engineName} on image")
-                        val ocrPages = ocrEngine.recognizeText(file, mimeType, onProgress)
+                        val modeLabel = if (enhancedHandwriting) "Enhanced handwriting OCR" else ocrEngine.engineName
+                        onProgress(0.35f, "Running $modeLabel on image")
+                        val ocrPages = ocrEngine.recognizeImage(
+                            file = file,
+                            enhancedHandwriting = enhancedHandwriting,
+                            onProgress = onProgress
+                        )
                         if (ocrPages.isNotEmpty()) {
                             ocrPages.forEach { page ->
                                 coroutineContext.ensureActive()
@@ -52,7 +58,11 @@ class LocalDocumentTextExtractor(
                             return@withContext info.copy(
                                 status = ExtractionStatus.COMPLETED,
                                 pages = ocrPages,
-                                note = "Extracted text from image with ${ocrEngine.engineName}."
+                                note = if (enhancedHandwriting) {
+                                    "Scanned with multi-pass handwriting mode (shadow removal + notebook line suppression). Review & edit any uncertain words in the Text tab."
+                                } else {
+                                    "Extracted text from image with multi-pass ${ocrEngine.engineName}. For notebook handwriting, tap 'Handwriting scan' to suppress lined paper."
+                                }
                             )
                         }
                     }
@@ -91,6 +101,7 @@ class LocalDocumentTextExtractor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: OutOfMemoryError) {
+            System.gc()
             ExtractionResult(
                 status = ExtractionStatus.FAILED,
                 pageCount = 0,
@@ -107,49 +118,71 @@ class LocalDocumentTextExtractor(
         }
     }
 
-    private suspend fun extractPdfIncremental(
+    private suspend fun extractPdfStreaming(
         file: File,
         resumeFromPage: Int,
         onPageCheckpoint: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
         onProgress: (Float, String) -> Unit
     ): ExtractionResult {
-        val result = pdfExtractor.extract(file, onProgress)
-        if (result.status == ExtractionStatus.FAILED) return result
+        // Step 1: Streaming, low-memory embedded text extraction with per-page checkpoints
+        val embeddedResult = pdfExtractor.extractStreaming(
+            file = file,
+            resumeFromPage = resumeFromPage,
+            onPageCheckpoint = onPageCheckpoint,
+            onProgress = onProgress,
+            paceDelayMs = PDF_EMBEDDED_PACE_MS
+        )
 
-        val embeddedByPage = result.pages.associateBy { it.pageNumber }
-        val totalPages = result.pageCount.coerceAtLeast(1)
-
-        // Emit embedded text checkpoints for pages not yet persisted
-        if (result.pages.isNotEmpty()) {
-            for (page in result.pages.sortedBy { it.pageNumber }) {
-                coroutineContext.ensureActive()
-                if (page.pageNumber > resumeFromPage) {
-                    onPageCheckpoint(page, totalPages)
-                }
-            }
-            return result
+        if (embeddedResult.status == ExtractionStatus.FAILED) return embeddedResult
+        if (embeddedResult.status == ExtractionStatus.COMPLETED || embeddedResult.pages.isNotEmpty()) {
+            return embeddedResult
         }
 
-        // No embedded text found → fall back to page-by-page on-device OCR with checkpointing!
+        // Step 2: Scanned/image-only PDF -> single-session, gently paced OCR (never re-opens PdfRenderer per page!)
+        val totalPages = embeddedResult.pageCount.coerceAtLeast(1)
         if (ocrEngine?.isAvailable == true) {
-            val collected = mutableListOf<ExtractedPage>()
-            val pagesToScan = totalPages.coerceAtMost(MAX_INCREMENTAL_OCR_PAGES)
-            var usedSinglePageApi = false
-            for (pageNum in (resumeFromPage + 1)..pagesToScan) {
-                coroutineContext.ensureActive()
-                val progress = 0.2f + (0.7f * pageNum.toFloat() / pagesToScan.coerceAtLeast(1))
-                onProgress(progress, "OCR page $pageNum of $pagesToScan")
+            val samplePages = mutableListOf<ExtractedPage>()
+            val streamingOutcome = ocrEngine.recognizePdfPagesStreaming(
+                file = file,
+                resumeFromPage = resumeFromPage,
+                maxPages = MAX_STREAMING_OCR_PAGES,
+                paceDelayMs = PDF_OCR_PACE_MS,
+                onPageRecognized = { page, pdfTotal ->
+                    coroutineContext.ensureActive()
+                    onPageCheckpoint(page, pdfTotal)
+                    if (samplePages.size < 5) {
+                        samplePages.add(page)
+                    }
+                },
+                onProgress = onProgress
+            )
 
-                val singlePage = ocrEngine.recognizePdfPage(file, pageNum)
-                if (singlePage != null) {
-                    usedSinglePageApi = true
-                    collected.add(singlePage)
-                    onPageCheckpoint(singlePage, totalPages)
+            if (streamingOutcome != null) {
+                val (pdfTotal, recognizedCount) = streamingOutcome
+                val effectiveTotal = maxOf(pdfTotal, totalPages)
+                return if (recognizedCount > 0) {
+                    val capNote = if (effectiveTotal > MAX_STREAMING_OCR_PAGES) {
+                        " (first $MAX_STREAMING_OCR_PAGES pages processed per safe session)"
+                    } else ""
+                    ExtractionResult(
+                        status = ExtractionStatus.COMPLETED,
+                        pageCount = effectiveTotal,
+                        pages = samplePages,
+                        note = "Extracted text from $recognizedCount of $effectiveTotal page(s) using paced ${ocrEngine.engineName}$capNote."
+                    )
+                } else {
+                    ExtractionResult(
+                        status = ExtractionStatus.NO_TEXT_FOUND,
+                        pageCount = effectiveTotal,
+                        pages = emptyList(),
+                        note = "No readable text found in embedded PDF content or via ${ocrEngine.engineName}. You can add a manual transcript in the Text tab."
+                    )
                 }
             }
 
-            // Support custom/test OcrEngine implementations that only implement recognizeText(...)
-            if (collected.isEmpty() && !usedSinglePageApi && resumeFromPage == 0) {
+            // Fallback for custom/test OcrEngine implementations that only implement recognizeText(...)
+            val collected = mutableListOf<ExtractedPage>()
+            if (resumeFromPage == 0) {
                 val bulk = ocrEngine.recognizeText(file, "application/pdf", onProgress)
                 for (page in bulk) {
                     coroutineContext.ensureActive()
@@ -159,14 +192,11 @@ class LocalDocumentTextExtractor(
             }
 
             return if (collected.isNotEmpty()) {
-                val truncatedNote = if (totalPages > MAX_INCREMENTAL_OCR_PAGES) {
-                    " (first $MAX_INCREMENTAL_OCR_PAGES pages scanned for battery safety)"
-                } else ""
                 ExtractionResult(
                     status = ExtractionStatus.COMPLETED,
                     pageCount = totalPages,
                     pages = collected,
-                    note = "Extracted text from ${collected.size} of $totalPages page(s) using ${ocrEngine.engineName}$truncatedNote."
+                    note = "Extracted text from ${collected.size} of $totalPages page(s) using ${ocrEngine.engineName}."
                 )
             } else {
                 ExtractionResult(
@@ -178,10 +208,12 @@ class LocalDocumentTextExtractor(
             }
         }
 
-        return result
+        return embeddedResult
     }
 
     companion object {
-        private const val MAX_INCREMENTAL_OCR_PAGES = 40
+        private const val PDF_EMBEDDED_PACE_MS = 25L
+        private const val PDF_OCR_PACE_MS = 220L
+        private const val MAX_STREAMING_OCR_PAGES = 500
     }
 }

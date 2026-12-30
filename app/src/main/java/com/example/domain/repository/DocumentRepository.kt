@@ -32,7 +32,7 @@ interface DocumentRepository {
     suspend fun updateDocumentTitleAndCategory(documentId: String, title: String, categoryId: String)
     suspend fun saveManualPageText(documentId: String, pageNumber: Int, text: String)
     suspend fun updateDocumentNotes(documentId: String, notes: String)
-    suspend fun reExtractDocument(documentId: String)
+    suspend fun reExtractDocument(documentId: String, enhancedHandwriting: Boolean = false)
     suspend fun deleteDocument(documentId: String)
 
     suspend fun addCategory(name: String, colorKey: String): Result<Category>

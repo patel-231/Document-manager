@@ -44,7 +44,8 @@ class LocalProcessingManager(
     override suspend fun enqueueExtraction(
         documentId: String,
         documentTitle: String,
-        batchId: String?
+        batchId: String?,
+        enhancedHandwriting: Boolean
     ) = withContext(Dispatchers.IO) {
         // Prevent duplicate active jobs for the same document
         val existingActive = jobDao.getActiveJobForDocument(documentId)
@@ -61,7 +62,11 @@ class LocalProcessingManager(
             documentTitle = documentTitle,
             status = JobStatus.WAITING.name,
             progress = 0f,
-            message = "Waiting in background queue",
+            message = if (enhancedHandwriting) {
+                "Queued for handwriting OCR (multi-pass)"
+            } else {
+                "Waiting in background queue"
+            },
             totalPages = doc?.pageCount ?: 0,
             processedPages = 0,
             fileSizeBytes = doc?.fileSizeBytes ?: 0L,

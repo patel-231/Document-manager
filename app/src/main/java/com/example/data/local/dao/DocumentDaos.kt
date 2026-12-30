@@ -189,6 +189,18 @@ interface DocumentPageDao {
     @Query("SELECT * FROM document_pages WHERE document_id = :documentId ORDER BY page_number ASC")
     suspend fun getByDocumentId(documentId: String): List<DocumentPageEntity>
 
+    @Query("SELECT * FROM document_pages WHERE document_id = :documentId ORDER BY page_number ASC LIMIT :limit")
+    suspend fun getSamplePages(documentId: String, limit: Int): List<DocumentPageEntity>
+
+    @Query("SELECT COUNT(*) FROM document_pages WHERE document_id = :documentId AND LENGTH(TRIM(extracted_text)) > 0")
+    suspend fun countIndexedPagesForDocument(documentId: String): Int
+
+    @Query("SELECT COUNT(*) FROM document_pages WHERE document_id = :documentId")
+    suspend fun countPagesForDocument(documentId: String): Int
+
+    @Query("SELECT MAX(page_number) FROM document_pages WHERE document_id = :documentId")
+    suspend fun getMaxPageNumber(documentId: String): Int?
+
     @Query("SELECT COUNT(*) FROM document_pages WHERE LENGTH(TRIM(extracted_text)) > 0")
     fun observeIndexedPageCount(): Flow<Int>
 

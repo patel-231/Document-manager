@@ -168,10 +168,12 @@ class DocumentProcessingWorker(
                         )
                     )
 
+                    val isHandwritingMode = job.message.contains("handwriting", ignoreCase = true)
                     val result = extractor.extract(
                         file = file,
                         mimeType = doc.mimeType,
                         resumeFromPage = resumeFromPage,
+                        enhancedHandwriting = isHandwritingMode,
                         onPageCheckpoint = { page, totalPages ->
                             // Verify job was not cancelled externally mid-document
                             val fresh = jobDao.getById(job.id)
@@ -240,9 +242,12 @@ class DocumentProcessingWorker(
                         continue
                     }
 
-                    // Reload all persisted pages (preserving checkpointed + manual entries)
-                    val allPersistedPages = pageDao.getByDocumentId(doc.id)
-                    val domainPages = allPersistedPages.map {
+                    // Reload only first 5 pages for metadata analysis so huge textbooks never spike RAM
+                    val samplePageEntities = pageDao.getSamplePages(doc.id, 5)
+                    val indexedPagesCount = pageDao.countIndexedPagesForDocument(doc.id)
+                    val maxSavedPageNum = pageDao.getMaxPageNumber(doc.id) ?: 0
+                    val persistedCount = pageDao.countPagesForDocument(doc.id)
+                    val domainPages = samplePageEntities.map {
                         com.example.domain.extraction.ExtractedPage(
                             pageNumber = it.pageNumber,
                             text = it.extractedText,
@@ -252,8 +257,8 @@ class DocumentProcessingWorker(
                     }
 
                     val finalStatus = when {
-                        result.status == ExtractionStatus.FAILED && allPersistedPages.isEmpty() -> ExtractionStatus.FAILED
-                        allPersistedPages.any { it.extractedText.isNotBlank() } -> ExtractionStatus.COMPLETED
+                        result.status == ExtractionStatus.FAILED && persistedCount == 0 -> ExtractionStatus.FAILED
+                        indexedPagesCount > 0 -> ExtractionStatus.COMPLETED
                         else -> result.status
                     }
 
@@ -297,7 +302,7 @@ class DocumentProcessingWorker(
                     }
 
                     val doneNow = System.currentTimeMillis()
-                    val finalPageCount = maxOf(result.pageCount, allPersistedPages.size, 1)
+                    val finalPageCount = maxOf(result.pageCount, maxSavedPageNum, 1)
                     docDao.updateExtractionState(
                         id = doc.id,
                         status = finalStatus.name,
@@ -312,7 +317,7 @@ class DocumentProcessingWorker(
                                 status = JobStatus.FAILED.name,
                                 progress = 1f,
                                 totalPages = finalPageCount,
-                                processedPages = allPersistedPages.size,
+                                processedPages = persistedCount,
                                 message = "Extraction failed",
                                 errorDetails = result.note ?: "File could not be extracted locally.",
                                 startTime = startTime,
@@ -323,7 +328,6 @@ class DocumentProcessingWorker(
                         )
                         sessionFailed++
                     } else {
-                        val indexedPages = allPersistedPages.count { it.extractedText.isNotBlank() }
                         jobDao.upsert(
                             job.copy(
                                 status = JobStatus.COMPLETED.name,
@@ -331,7 +335,7 @@ class DocumentProcessingWorker(
                                 totalPages = finalPageCount,
                                 processedPages = finalPageCount,
                                 message = when (finalStatus) {
-                                    ExtractionStatus.COMPLETED -> "Indexed $indexedPages of $finalPageCount page(s)"
+                                    ExtractionStatus.COMPLETED -> "Indexed $indexedPagesCount of $finalPageCount page(s)"
                                     ExtractionStatus.NO_TEXT_FOUND -> "No readable text found"
                                     else -> result.note ?: "Completed"
                                 },

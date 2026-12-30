@@ -530,6 +530,166 @@ class DocVaultRobolectricTest {
         assertEquals(0.5f, summary.overallProgress, 0.01f)
     }
 
+    @Test
+    fun pdfStreamingExtractor_skipsImagesAndSupportsResumeCheckpoint() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pdfFile = File(context.cacheDir, "textbook_stream.pdf")
+        val p1 = deflate("BT /F1 12 Tf 72 720 Td (Chapter One Introduction) Tj ET".toByteArray(Charsets.ISO_8859_1))
+        val p2 = deflate("BT /F1 12 Tf 72 720 Td (Chapter Two Thermodynamics) Tj ET".toByteArray(Charsets.ISO_8859_1))
+        val fakeImagePayload = ByteArray(128 * 1024) { (it % 251).toByte() }
+
+        val out = ByteArrayOutputStream()
+        fun w(s: String) = out.write(s.toByteArray(Charsets.ISO_8859_1))
+        w("%PDF-1.5\n")
+        w("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        w("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
+        w("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+        w("4 0 obj\n<< /Filter /FlateDecode /Length ${p1.size} >>\nstream\n")
+        out.write(p1)
+        w("\nendstream\nendobj\n")
+        w("5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n")
+        w("6 0 obj\n<< /Filter /FlateDecode /Length ${p2.size} >>\nstream\n")
+        out.write(p2)
+        w("\nendstream\nendobj\n")
+        // Embed a large JPEG image stream that must be skipped without inflating/reading
+        w("7 0 obj\n<< /Type /XObject /Subtype /Image /Filter /DCTDecode /Length ${fakeImagePayload.size} >>\nstream\n")
+        out.write(fakeImagePayload)
+        w("\nendstream\nendobj\n%%EOF\n")
+        pdfFile.writeBytes(out.toByteArray())
+
+        val extractor = PdfStreamTextExtractor()
+        val checkpoints = mutableListOf<ExtractedPage>()
+        val res = extractor.extractStreaming(
+            file = pdfFile,
+            resumeFromPage = 0,
+            onPageCheckpoint = { page, _ -> checkpoints.add(page) },
+            onProgress = { _, _ -> },
+            paceDelayMs = 0L
+        )
+        assertEquals(ExtractionStatus.COMPLETED, res.status)
+        assertEquals(2, checkpoints.size)
+        assertTrue(checkpoints[0].text.contains("Chapter One"))
+        assertTrue(checkpoints[1].text.contains("Thermodynamics"))
+
+        // Verify resumeFromPage skips page 1
+        val resumedCheckpoints = mutableListOf<ExtractedPage>()
+        extractor.extractStreaming(
+            file = pdfFile,
+            resumeFromPage = 1,
+            onPageCheckpoint = { page, _ -> resumedCheckpoints.add(page) },
+            onProgress = { _, _ -> },
+            paceDelayMs = 0L
+        )
+        assertEquals(1, resumedCheckpoints.size)
+        assertEquals(2, resumedCheckpoints.first().pageNumber)
+        pdfFile.delete()
+    }
+
+    @Test
+    fun handwritingPreprocessor_flattensShadowsAndSuppressesRuledLines() {
+        val w = 80
+        val h = 60
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            for (x in 0 until w) {
+                // Dark shadow on left half (110) vs bright paper on right half (240)
+                val paper = if (x < w / 2) 110 else 240
+                val isRuledLine = (y == 30)
+                val isVerticalStroke = (x == 45 && y in 15..45)
+                val v = when {
+                    isVerticalStroke -> 25
+                    isRuledLine -> (paper * 0.65).toInt()
+                    else -> paper
+                }
+                pixels[y * w + x] = android.graphics.Color.rgb(v, v, v)
+            }
+        }
+
+        val normalized = com.example.data.extraction.HandwritingImagePreprocessor
+            .normalizeIlluminationGrayscale(pixels, w, h)
+        // After illumination normalization, left shadowed paper and right bright paper should be close
+        val leftPaper = normalized[10 * w + 10]
+        val rightPaper = normalized[10 * w + 65]
+        assertTrue("Expected shadow flattened, got left=$leftPaper right=$rightPaper", kotlin.math.abs(leftPaper - rightPaper) < 25)
+
+        // Suppress horizontal ruled line while keeping the crossing vertical ink stroke dark
+        com.example.data.extraction.HandwritingImagePreprocessor
+            .suppressHorizontalNotebookLines(normalized, w, h)
+        val clearedLinePixel = normalized[30 * w + 20]
+        val keptStrokePixel = normalized[30 * w + 45]
+        assertTrue("Ruled line should brighten (got $clearedLinePixel)", clearedLinePixel > 200)
+        assertTrue("Crossing stroke must stay dark (got $keptStrokePixel)", keptStrokePixel < 120)
+    }
+
+    @Test
+    fun mlKitOcrEngine_clustersSlantedHandwritingLinesInReadingOrder() {
+        val lines = listOf(
+            com.example.data.extraction.MlKitOcrEngine.LineEntry(text = "world", centerY = 108, left = 220, height = 30),
+            com.example.data.extraction.MlKitOcrEngine.LineEntry(text = "Hello", centerY = 100, left = 20, height = 30),
+            com.example.data.extraction.MlKitOcrEngine.LineEntry(text = "notes", centerY = 162, left = 180, height = 30),
+            com.example.data.extraction.MlKitOcrEngine.LineEntry(text = "My", centerY = 158, left = 20, height = 30)
+        )
+        val ordered = com.example.data.extraction.MlKitOcrEngine.clusterLinesByBaseline(lines)
+        assertEquals("Hello world\nMy notes", ordered)
+    }
+
+    @Test
+    fun mlKitOcrEngine_qualityScorePrefersCleanWordsOverNoise() {
+        val clean = com.example.data.extraction.MlKitOcrEngine.computeTextQualityScore(
+            text = "Newton second law force equals mass times acceleration",
+            avgConfidence = 0.86f
+        )
+        val noisy = com.example.data.extraction.MlKitOcrEngine.computeTextQualityScore(
+            text = "| _ ~ N3w | t0^ ~ = ! @ #",
+            avgConfidence = 0.34f
+        )
+        assertTrue("Expected clean=$clean > noisy=$noisy", clean > noisy + 30f)
+    }
+
+    @Test
+    fun localDocumentTextExtractor_usesSingleSessionStreamingForScannedPdf() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val scannedPdf = File(context.cacheDir, "scanned_stream.pdf").apply {
+            writeBytes("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n3 0 obj\n<< /Type /Page /Parent 2 0 R >>\nendobj\n%%EOF\n".toByteArray())
+        }
+        var streamingCalls = 0
+        var perPageCalls = 0
+        val fakeOcr = object : com.example.domain.extraction.OcrEngine {
+            override val isAvailable: Boolean = true
+            override val engineName: String = "Test OCR"
+            override suspend fun recognizeText(file: File, mimeType: String, onProgress: (Float, String) -> Unit): List<ExtractedPage> = emptyList()
+            override suspend fun recognizePdfPage(file: File, pageNumberOneBased: Int): ExtractedPage? {
+                perPageCalls++
+                return null
+            }
+            override suspend fun recognizePdfPagesStreaming(
+                file: File,
+                resumeFromPage: Int,
+                maxPages: Int,
+                paceDelayMs: Long,
+                onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
+                onProgress: (Float, String) -> Unit
+            ): Pair<Int, Int> {
+                streamingCalls++
+                onPageRecognized(ExtractedPage(pageNumber = 1, text = "Textbook Chapter 1"), 1)
+                return 1 to 1
+            }
+        }
+        val extractor = com.example.data.extraction.LocalDocumentTextExtractor(ocrEngine = fakeOcr)
+        val checkpoints = mutableListOf<ExtractedPage>()
+        val result = extractor.extract(
+            file = scannedPdf,
+            mimeType = "application/pdf",
+            onPageCheckpoint = { p, _ -> checkpoints.add(p) },
+            onProgress = { _, _ -> }
+        )
+        assertEquals(1, streamingCalls)
+        assertEquals(0, perPageCalls)
+        assertEquals(ExtractionStatus.COMPLETED, result.status)
+        assertEquals(1, checkpoints.size)
+        scannedPdf.delete()
+    }
+
     private fun deflate(input: ByteArray): ByteArray {
         val deflater = Deflater()
         deflater.setInput(input)

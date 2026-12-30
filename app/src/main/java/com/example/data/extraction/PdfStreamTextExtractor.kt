@@ -5,149 +5,45 @@ import android.os.ParcelFileDescriptor
 import com.example.domain.extraction.ExtractedPage
 import com.example.domain.extraction.ExtractionResult
 import com.example.domain.model.ExtractionStatus
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.RandomAccessFile
 import java.nio.charset.Charset
 import java.util.zip.Inflater
+import kotlin.coroutines.coroutineContext
 
 /**
- * Pure-Kotlin, strictly offline PDF text extractor.
- * Never modifies the original PDF and never writes document content to logs.
+ * Low-memory, streaming, strictly offline PDF text extractor using RandomAccessFile.
  *
- * Supports:
- * - Page counting via Android PdfRenderer (with object-header fallback)
- * - Uncompressed and FlateDecode (zlib) PDF content streams
- * - Per-page /Contents resolution for accurate page-by-page indexing
- * - BT/ET text operators: Tj, TJ (with kerning spacing), ', "
- * - Literal string escapes, octal codes, hex strings, UTF-16BE BOM
- * - Basic /ToUnicode CMap tables (beginbfchar / beginbfrange)
+ * Key crash-prevention design for large textbooks (18 MB–200 MB+):
+ * - NEVER loads the full PDF into RAM (no file.readBytes(), no full-file String conversion).
+ * - Scans the file in bounded 256 KB byte chunks, storing only compact object offsets/flags.
+ * - Strictly skips image/media streams (/Subtype /Image, /DCTDecode, /JPXDecode, etc.).
+ * - Reads & inflates only ONE page's content stream at a time with hard decompression caps.
+ * - Supports PDF 1.5+ /ObjStm compressed object streams (bounded) for modern textbooks.
+ * - Emits per-page checkpoints immediately and paces execution gently so GC & thermal stay calm.
+ * - Catches OutOfMemoryError per stream/page so one bad page never kills the whole job.
+ *
+ * Never modifies original files and never logs document content.
  */
 class PdfStreamTextExtractor {
 
-    private data class PdfObj(
+    private data class ObjIndex(
         val id: Int,
-        val dict: String,
-        val streamStart: Int?,
-        val streamEnd: Int?
+        val dictOffset: Long,
+        val dictLen: Int,
+        val streamOffset: Long?,
+        val streamLen: Int?,
+        val flags: Int
     )
 
-    fun extract(file: File, onProgress: (Float, String) -> Unit): ExtractionResult {
-        if (!file.exists()) {
-            return ExtractionResult(
-                status = ExtractionStatus.FAILED,
-                pageCount = 0,
-                pages = emptyList(),
-                note = "Original PDF file could not be located in vault storage."
-            )
-        }
-
-        val rendererPageCount = readPageCountWithRenderer(file)
-        if (file.length() > MAX_IN_MEMORY_PDF_BYTES) {
-            return ExtractionResult(
-                status = ExtractionStatus.NO_TEXT_FOUND,
-                pageCount = rendererPageCount.coerceAtLeast(1),
-                pages = emptyList(),
-                note = "PDF exceeds fast local text scan limit (${MAX_IN_MEMORY_PDF_BYTES / (1024 * 1024)} MB). Original is safely stored and viewable."
-            )
-        }
-
-        onProgress(0.15f, "Reading PDF structure")
-        val rawBytes = runCatching { file.readBytes() }.getOrElse {
-            return ExtractionResult(
-                status = ExtractionStatus.FAILED,
-                pageCount = rendererPageCount,
-                pages = emptyList(),
-                note = "Unable to read PDF file bytes. Check available memory or storage."
-            )
-        }
-        val latin1 = String(rawBytes, Charsets.ISO_8859_1)
-
-        if (!latin1.take(1024).contains("%PDF-")) {
-            return ExtractionResult(
-                status = ExtractionStatus.FAILED,
-                pageCount = 0,
-                pages = emptyList(),
-                note = "Corrupt or invalid PDF file header. Original file remains safely stored."
-            )
-        }
-
-        if (ENCRYPT_REGEX.containsMatchIn(latin1)) {
-            return ExtractionResult(
-                status = ExtractionStatus.FAILED,
-                pageCount = rendererPageCount.coerceAtLeast(1),
-                pages = emptyList(),
-                note = "This PDF is password-protected or encrypted and cannot be extracted locally."
-            )
-        }
-
-        val objects = parseObjects(latin1, rawBytes)
-        val cMap = buildCombinedToUnicodeCMap(objects, rawBytes)
-
-        onProgress(0.4f, "Extracting embedded text")
-        val pageObjs = objects.values
-            .filter { PAGE_TYPE_REGEX.containsMatchIn(it.dict) && !PAGES_TYPE_REGEX.containsMatchIn(it.dict) }
-            .sortedBy { it.id }
-
-        val extractedPages = mutableListOf<ExtractedPage>()
-        if (pageObjs.isNotEmpty()) {
-            pageObjs.forEachIndexed { index, pageObj ->
-                val contentRefs = extractContentRefs(pageObj.dict)
-                val pageTextBuilder = StringBuilder()
-                for (refId in contentRefs) {
-                    val streamObj = objects[refId] ?: continue
-                    val decoded = decodeStreamBytes(streamObj, rawBytes) ?: continue
-                    val text = extractTextFromContentStream(decoded, cMap)
-                    if (text.isNotBlank()) {
-                        if (pageTextBuilder.isNotEmpty()) pageTextBuilder.append('\n')
-                        pageTextBuilder.append(text)
-                    }
-                }
-                val cleaned = normalizeText(pageTextBuilder.toString())
-                if (cleaned.isNotBlank()) {
-                    extractedPages.add(ExtractedPage(pageNumber = index + 1, text = cleaned))
-                }
-                val progress = 0.4f + (0.45f * (index + 1).toFloat() / pageObjs.size)
-                onProgress(progress, "Scanning page ${index + 1} of ${pageObjs.size}")
-            }
-        }
-
-        // Fallback if /Type /Page /Contents references couldn't be resolved directly
-        if (extractedPages.isEmpty()) {
-            val streamTexts = mutableListOf<String>()
-            for (obj in objects.values.sortedBy { it.id }) {
-                if (obj.streamStart == null || obj.streamEnd == null) continue
-                if (obj.dict.contains("/Subtype /Image") || obj.dict.contains("/Subtype/Image")) continue
-                val decoded = decodeStreamBytes(obj, rawBytes) ?: continue
-                if (!decoded.contains("BT")) continue
-                val text = normalizeText(extractTextFromContentStream(decoded, cMap))
-                if (text.isNotBlank()) {
-                    streamTexts.add(text)
-                }
-            }
-            streamTexts.forEachIndexed { idx, txt ->
-                extractedPages.add(ExtractedPage(pageNumber = idx + 1, text = txt))
-            }
-        }
-
-        val finalPageCount = maxOf(rendererPageCount, pageObjs.size, extractedPages.size, 1)
-        val hasRealText = extractedPages.any { it.text.isNotBlank() }
-
-        return if (hasRealText) {
-            ExtractionResult(
-                status = ExtractionStatus.COMPLETED,
-                pageCount = finalPageCount,
-                pages = extractedPages,
-                note = "Extracted embedded text from ${extractedPages.size} of $finalPageCount page(s)."
-            )
-        } else {
-            ExtractionResult(
-                status = ExtractionStatus.NO_TEXT_FOUND,
-                pageCount = finalPageCount,
-                pages = emptyList(),
-                note = "No selectable text found. This appears to be a scanned or image-based PDF. You can add a manual transcript in the Text tab."
-            )
-        }
-    }
+    private data class InlinePageDict(
+        val id: Int,
+        val dict: String
+    )
 
     private fun readPageCountWithRenderer(file: File): Int {
         return runCatching {
@@ -159,56 +55,916 @@ class PdfStreamTextExtractor {
         }.getOrDefault(0)
     }
 
-    private fun parseObjects(latin1: String, rawBytes: ByteArray): Map<Int, PdfObj> {
-        val result = LinkedHashMap<Int, PdfObj>()
-        val objMatches = OBJ_HEADER_REGEX.findAll(latin1)
-        for (match in objMatches) {
-            val id = match.groupValues[1].toIntOrNull() ?: continue
-            val bodyStart = match.range.last + 1
-            val endObjIdx = latin1.indexOf("endobj", bodyStart)
-            if (endObjIdx <= bodyStart) continue
+    /**
+     * Backward-compatible synchronous extraction (delegates to streaming parser with no delay).
+     */
+    fun extract(file: File, onProgress: (Float, String) -> Unit): ExtractionResult {
+        val pages = mutableListOf<ExtractedPage>()
+        return extractCore(
+            file = file,
+            resumeFromPage = 0,
+            onProgress = onProgress,
+            onPageEmit = { page, _ -> pages.add(page) },
+            checkCancel = {},
+            keepAllInMemory = true,
+            memoryPagesOut = pages
+        )
+    }
 
-            val streamKeywordIdx = latin1.indexOf("stream", bodyStart)
-            val hasStream = streamKeywordIdx in bodyStart until endObjIdx &&
-                isStreamKeyword(latin1, streamKeywordIdx)
+    /**
+     * Memory-safe async streaming extraction: checkpoints every page straight to Room,
+     * checks coroutine cancellation between pages, and yields gently between pages.
+     */
+    suspend fun extractStreaming(
+        file: File,
+        resumeFromPage: Int,
+        onPageCheckpoint: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
+        onProgress: (Float, String) -> Unit,
+        paceDelayMs: Long = DEFAULT_PAGE_PACE_MS
+    ): ExtractionResult {
+        if (!file.exists()) {
+            return ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = 0,
+                pages = emptyList(),
+                note = "Original PDF file could not be located in vault storage."
+            )
+        }
 
-            if (hasStream) {
-                val dict = latin1.substring(bodyStart, streamKeywordIdx)
-                var dataStart = streamKeywordIdx + "stream".length
-                if (dataStart < rawBytes.size && rawBytes[dataStart] == '\r'.code.toByte()) dataStart++
-                if (dataStart < rawBytes.size && rawBytes[dataStart] == '\n'.code.toByte()) dataStart++
+        val rendererPageCount = readPageCountWithRenderer(file)
+        val firstPages = mutableListOf<ExtractedPage>()
+        var emittedPages = 0
+        var totalPagesEstimate = rendererPageCount.coerceAtLeast(1)
 
-                val endStreamIdx = latin1.indexOf("endstream", dataStart)
-                val validEnd = if (endStreamIdx in dataStart..endObjIdx) endStreamIdx else null
-                val trimmedEnd = validEnd?.let { trimTrailingCrlf(rawBytes, dataStart, it) }
+        try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLength = raf.length()
+                if (fileLength < 8L) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = 0,
+                        pages = emptyList(),
+                        note = "Corrupt or empty PDF file. Original file remains safely stored."
+                    )
+                }
 
-                result[id] = PdfObj(
-                    id = id,
-                    dict = dict,
-                    streamStart = dataStart,
-                    streamEnd = trimmedEnd
+                // Step 1: Verify %PDF- header using only the first 4 KB
+                val headerSize = minOf(4096L, fileLength).toInt()
+                val headerBytes = ByteArray(headerSize)
+                raf.seek(0L)
+                raf.readFully(headerBytes)
+                val headerStr = String(headerBytes, Charsets.ISO_8859_1)
+                if (!headerStr.contains("%PDF-")) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = 0,
+                        pages = emptyList(),
+                        note = "Corrupt or invalid PDF file header. Original file remains safely stored."
+                    )
+                }
+
+                // Step 2: Check tail trailer (last 64 KB) for /Encrypt
+                val tailSize = minOf(65_536L, fileLength).toInt()
+                val tailBytes = ByteArray(tailSize)
+                raf.seek(fileLength - tailSize)
+                raf.readFully(tailBytes)
+                val tailStr = String(tailBytes, Charsets.ISO_8859_1)
+                if (ENCRYPT_REGEX.containsMatchIn(tailStr)) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = rendererPageCount.coerceAtLeast(1),
+                        pages = emptyList(),
+                        note = "This PDF is password-protected or encrypted and cannot be extracted locally."
+                    )
+                }
+
+                onProgress(0.08f, "Indexing PDF structure (low-memory mode)")
+                val objects = indexObjectsStreaming(raf, fileLength) { frac ->
+                    onProgress(0.08f + frac * 0.14f, "Indexing PDF structure")
+                }
+
+                // Check object dicts for /Encrypt (safe: only checks small text dicts, never binary image payloads)
+                if (hasEncryptInDicts(raf, objects)) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = rendererPageCount.coerceAtLeast(1),
+                        pages = emptyList(),
+                        note = "This PDF is password-protected or encrypted and cannot be extracted locally."
+                    )
+                }
+
+                coroutineContext.ensureActive()
+
+                // Collect /Type /Page dicts from top-level objects AND bounded /ObjStm streams
+                val pageDicts = mutableListOf<InlinePageDict>()
+                val toUnicodeRefs = HashSet<Int>()
+
+                for (obj in objects.values) {
+                    if ((obj.flags and FLAG_PAGE) != 0) {
+                        val dict = readSliceAsLatin1(raf, obj.dictOffset, obj.dictLen.coerceAtMost(MAX_DICT_BYTES))
+                        if (dict != null && !PAGES_TYPE_REGEX.containsMatchIn(dict)) {
+                            pageDicts.add(InlinePageDict(obj.id, dict))
+                        }
+                    } else if ((obj.flags and FLAG_TOUNICODE_OWNER) != 0) {
+                        val dict = readSliceAsLatin1(raf, obj.dictOffset, obj.dictLen.coerceAtMost(MAX_DICT_BYTES))
+                        if (dict != null) {
+                            for (m in TOUNICODE_REF_REGEX.findAll(dict)) {
+                                m.groupValues[1].toIntOrNull()?.let(toUnicodeRefs::add)
+                            }
+                        }
+                    }
+                }
+
+                // Inspect PDF 1.5+ /ObjStm compressed object streams one at a time (strictly bounded)
+                if (pageDicts.isEmpty() || toUnicodeRefs.isEmpty()) {
+                    val objStms = objects.values.filter {
+                        (it.flags and FLAG_OBJSTM) != 0 &&
+                            (it.flags and FLAG_IMAGE) == 0 &&
+                            it.streamLen != null &&
+                            it.streamLen in 1..MAX_OBJSTM_COMPRESSED_BYTES
+                    }.take(MAX_OBJSTM_COUNT)
+                    for (stm in objStms) {
+                        coroutineContext.ensureActive()
+                        val parsed = parseObjStmObjects(raf, stm)
+                        for (entry in parsed) {
+                            if (PAGE_TYPE_REGEX.containsMatchIn(entry.dict) &&
+                                !PAGES_TYPE_REGEX.containsMatchIn(entry.dict)
+                            ) {
+                                pageDicts.add(entry)
+                            }
+                            if (entry.dict.contains("/ToUnicode")) {
+                                for (m in TOUNICODE_REF_REGEX.findAll(entry.dict)) {
+                                    m.groupValues[1].toIntOrNull()?.let(toUnicodeRefs::add)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                pageDicts.sortBy { it.id }
+                totalPagesEstimate = maxOf(rendererPageCount, pageDicts.size, 1)
+
+                // Step 3: Build compact /ToUnicode CMap only from tiny referenced/candidate non-image streams
+                onProgress(0.24f, "Loading font character maps")
+                val cMap = buildCMapStreaming(raf, objects, toUnicodeRefs)
+
+                coroutineContext.ensureActive()
+
+                // Step 4: Extract page-by-page via /Contents references, immediately emitting checkpoints
+                if (pageDicts.isNotEmpty()) {
+                    pageDicts.forEachIndexed { index, pageEntry ->
+                        coroutineContext.ensureActive()
+                        val pageNum = index + 1
+                        if (pageNum <= resumeFromPage) {
+                            return@forEachIndexed
+                        }
+
+                        val pageText = try {
+                            val contentRefs = extractContentRefs(pageEntry.dict)
+                            val sb = StringBuilder()
+                            for (refId in contentRefs.take(MAX_CONTENTS_REFS_PER_PAGE)) {
+                                val streamObj = objects[refId] ?: continue
+                                if ((streamObj.flags and FLAG_IMAGE) != 0) continue
+                                val decoded = decodeStreamSafe(raf, streamObj, MAX_DECOMPRESSED_CONTENT_BYTES) ?: continue
+                                val extracted = extractTextFromContentStream(decoded, cMap)
+                                if (extracted.isNotBlank()) {
+                                    if (sb.isNotEmpty()) sb.append('\n')
+                                    sb.append(extracted)
+                                }
+                            }
+                            normalizeText(sb.toString())
+                        } catch (_: OutOfMemoryError) {
+                            System.gc()
+                            ""
+                        } catch (_: Throwable) {
+                            ""
+                        }
+
+                        if (pageText.isNotBlank()) {
+                            val ep = ExtractedPage(pageNumber = pageNum, text = pageText)
+                            onPageCheckpoint(ep, totalPagesEstimate)
+                            emittedPages++
+                            if (firstPages.size < MAX_SAMPLE_PAGES_IN_MEMORY) {
+                                firstPages.add(ep)
+                            }
+                        }
+
+                        val progress = 0.25f + (0.70f * pageNum.toFloat() / totalPagesEstimate.coerceAtLeast(1))
+                        onProgress(progress, "Scanning page $pageNum of $totalPagesEstimate")
+
+                        // Gentle breather between pages to keep memory pressure & CPU low
+                        if (paceDelayMs > 0L) {
+                            delay(paceDelayMs)
+                        }
+                    }
+                }
+
+                // Fallback if /Type /Page /Contents references couldn't be resolved directly
+                if (emittedPages == 0 && resumeFromPage == 0) {
+                    val candidates = objects.values
+                        .filter {
+                            it.streamOffset != null &&
+                                it.streamLen != null &&
+                                it.streamLen in 8..MAX_FALLBACK_STREAM_COMPRESSED_BYTES &&
+                                (it.flags and FLAG_IMAGE) == 0 &&
+                                (it.flags and FLAG_OBJSTM) == 0 &&
+                                (it.flags and FLAG_FONT_STREAM) == 0
+                        }
+                        .sortedBy { it.id }
+                        .take(MAX_FALLBACK_STREAMS)
+
+                    var pageIdx = 0
+                    for (obj in candidates) {
+                        coroutineContext.ensureActive()
+                        val text = try {
+                            val decoded = decodeStreamSafe(raf, obj, MAX_DECOMPRESSED_CONTENT_BYTES) ?: continue
+                            if (!decoded.contains("BT")) continue
+                            normalizeText(extractTextFromContentStream(decoded, cMap))
+                        } catch (_: OutOfMemoryError) {
+                            System.gc()
+                            continue
+                        } catch (_: Throwable) {
+                            continue
+                        }
+
+                        if (text.isNotBlank()) {
+                            pageIdx++
+                            val ep = ExtractedPage(pageNumber = pageIdx, text = text)
+                            onPageCheckpoint(ep, maxOf(totalPagesEstimate, pageIdx))
+                            emittedPages++
+                            if (firstPages.size < MAX_SAMPLE_PAGES_IN_MEMORY) {
+                                firstPages.add(ep)
+                            }
+                            if (paceDelayMs > 0L) delay(paceDelayMs)
+                        }
+                    }
+                    totalPagesEstimate = maxOf(totalPagesEstimate, pageIdx)
+                }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            return if (emittedPages > 0) {
+                ExtractionResult(
+                    status = ExtractionStatus.COMPLETED,
+                    pageCount = totalPagesEstimate,
+                    pages = firstPages,
+                    note = "Saved $emittedPages page(s) before reaching low memory. Retry to continue remaining pages."
                 )
             } else {
-                val dict = latin1.substring(bodyStart, endObjIdx)
-                result[id] = PdfObj(id = id, dict = dict, streamStart = null, streamEnd = null)
+                ExtractionResult(
+                    status = ExtractionStatus.FAILED,
+                    pageCount = totalPagesEstimate,
+                    pages = emptyList(),
+                    note = "Device memory was too low to parse this PDF. Close other apps and tap Retry."
+                )
+            }
+        } catch (_: Throwable) {
+            return if (emittedPages > 0) {
+                ExtractionResult(
+                    status = ExtractionStatus.COMPLETED,
+                    pageCount = totalPagesEstimate,
+                    pages = firstPages,
+                    note = "Extracted $emittedPages page(s) (some sections could not be decoded locally)."
+                )
+            } else {
+                ExtractionResult(
+                    status = ExtractionStatus.FAILED,
+                    pageCount = totalPagesEstimate,
+                    pages = emptyList(),
+                    note = "PDF structure could not be parsed locally. Original file remains safely stored."
+                )
             }
         }
+
+        return if (emittedPages > 0) {
+            ExtractionResult(
+                status = ExtractionStatus.COMPLETED,
+                pageCount = totalPagesEstimate,
+                pages = firstPages,
+                note = "Extracted embedded text from $emittedPages page(s) of $totalPagesEstimate (low-memory streaming)."
+            )
+        } else {
+            ExtractionResult(
+                status = ExtractionStatus.NO_TEXT_FOUND,
+                pageCount = totalPagesEstimate,
+                pages = emptyList(),
+                note = "No selectable text found. This appears to be a scanned or image-based PDF."
+            )
+        }
+    }
+
+    private fun extractCore(
+        file: File,
+        resumeFromPage: Int,
+        onProgress: (Float, String) -> Unit,
+        onPageEmit: (ExtractedPage, Int) -> Unit,
+        checkCancel: () -> Unit,
+        keepAllInMemory: Boolean,
+        memoryPagesOut: MutableList<ExtractedPage>
+    ): ExtractionResult {
+        if (!file.exists()) {
+            return ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = 0,
+                pages = emptyList(),
+                note = "Original PDF file could not be located in vault storage."
+            )
+        }
+        val rendererPageCount = readPageCountWithRenderer(file)
+        var emitted = 0
+        var totalPagesEstimate = rendererPageCount.coerceAtLeast(1)
+
+        return try {
+            RandomAccessFile(file, "r").use { raf ->
+                val fileLength = raf.length()
+                if (fileLength < 8L) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = 0,
+                        pages = emptyList(),
+                        note = "Corrupt or empty PDF file. Original file remains safely stored."
+                    )
+                }
+
+                val headerSize = minOf(4096L, fileLength).toInt()
+                val headerBytes = ByteArray(headerSize)
+                raf.seek(0L)
+                raf.readFully(headerBytes)
+                if (!String(headerBytes, Charsets.ISO_8859_1).contains("%PDF-")) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = 0,
+                        pages = emptyList(),
+                        note = "Corrupt or invalid PDF file header. Original file remains safely stored."
+                    )
+                }
+
+                val tailSize = minOf(65_536L, fileLength).toInt()
+                val tailBytes = ByteArray(tailSize)
+                raf.seek(fileLength - tailSize)
+                raf.readFully(tailBytes)
+                if (ENCRYPT_REGEX.containsMatchIn(String(tailBytes, Charsets.ISO_8859_1))) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = rendererPageCount.coerceAtLeast(1),
+                        pages = emptyList(),
+                        note = "This PDF is password-protected or encrypted and cannot be extracted locally."
+                    )
+                }
+
+                onProgress(0.15f, "Indexing PDF structure")
+                val objects = indexObjectsStreaming(raf, fileLength) {}
+                if (hasEncryptInDicts(raf, objects)) {
+                    return ExtractionResult(
+                        status = ExtractionStatus.FAILED,
+                        pageCount = rendererPageCount.coerceAtLeast(1),
+                        pages = emptyList(),
+                        note = "This PDF is password-protected or encrypted and cannot be extracted locally."
+                    )
+                }
+
+                val pageDicts = mutableListOf<InlinePageDict>()
+                val toUnicodeRefs = HashSet<Int>()
+                for (obj in objects.values) {
+                    if ((obj.flags and FLAG_PAGE) != 0) {
+                        val dict = readSliceAsLatin1(raf, obj.dictOffset, obj.dictLen.coerceAtMost(MAX_DICT_BYTES))
+                        if (dict != null && !PAGES_TYPE_REGEX.containsMatchIn(dict)) {
+                            pageDicts.add(InlinePageDict(obj.id, dict))
+                        }
+                    } else if ((obj.flags and FLAG_TOUNICODE_OWNER) != 0) {
+                        val dict = readSliceAsLatin1(raf, obj.dictOffset, obj.dictLen.coerceAtMost(MAX_DICT_BYTES))
+                        if (dict != null) {
+                            for (m in TOUNICODE_REF_REGEX.findAll(dict)) {
+                                m.groupValues[1].toIntOrNull()?.let(toUnicodeRefs::add)
+                            }
+                        }
+                    }
+                }
+                pageDicts.sortBy { it.id }
+                totalPagesEstimate = maxOf(rendererPageCount, pageDicts.size, 1)
+                val cMap = buildCMapStreaming(raf, objects, toUnicodeRefs)
+
+                if (pageDicts.isNotEmpty()) {
+                    pageDicts.forEachIndexed { index, entry ->
+                        checkCancel()
+                        val pageNum = index + 1
+                        if (pageNum <= resumeFromPage) return@forEachIndexed
+                        val sb = StringBuilder()
+                        for (refId in extractContentRefs(entry.dict).take(MAX_CONTENTS_REFS_PER_PAGE)) {
+                            val streamObj = objects[refId] ?: continue
+                            if ((streamObj.flags and FLAG_IMAGE) != 0) continue
+                            val decoded = decodeStreamSafe(raf, streamObj, MAX_DECOMPRESSED_CONTENT_BYTES) ?: continue
+                            val extracted = extractTextFromContentStream(decoded, cMap)
+                            if (extracted.isNotBlank()) {
+                                if (sb.isNotEmpty()) sb.append('\n')
+                                sb.append(extracted)
+                            }
+                        }
+                        val cleaned = normalizeText(sb.toString())
+                        if (cleaned.isNotBlank()) {
+                            val ep = ExtractedPage(pageNumber = pageNum, text = cleaned)
+                            onPageEmit(ep, totalPagesEstimate)
+                            if (!keepAllInMemory && memoryPagesOut.size < MAX_SAMPLE_PAGES_IN_MEMORY) {
+                                memoryPagesOut.add(ep)
+                            }
+                            emitted++
+                        }
+                        onProgress(0.3f + 0.6f * pageNum / totalPagesEstimate, "Scanning page $pageNum of $totalPagesEstimate")
+                    }
+                }
+
+                if (emitted == 0) {
+                    val candidates = objects.values
+                        .filter {
+                            it.streamOffset != null &&
+                                it.streamLen != null &&
+                                it.streamLen in 8..MAX_FALLBACK_STREAM_COMPRESSED_BYTES &&
+                                (it.flags and FLAG_IMAGE) == 0 &&
+                                (it.flags and FLAG_OBJSTM) == 0
+                        }
+                        .sortedBy { it.id }
+                        .take(MAX_FALLBACK_STREAMS)
+                    var pageIdx = 0
+                    for (obj in candidates) {
+                        val decoded = decodeStreamSafe(raf, obj, MAX_DECOMPRESSED_CONTENT_BYTES) ?: continue
+                        if (!decoded.contains("BT")) continue
+                        val text = normalizeText(extractTextFromContentStream(decoded, cMap))
+                        if (text.isNotBlank()) {
+                            pageIdx++
+                            val ep = ExtractedPage(pageNumber = pageIdx, text = text)
+                            onPageEmit(ep, maxOf(totalPagesEstimate, pageIdx))
+                            emitted++
+                        }
+                    }
+                    totalPagesEstimate = maxOf(totalPagesEstimate, pageIdx)
+                }
+            }
+
+            if (emitted > 0) {
+                ExtractionResult(
+                    status = ExtractionStatus.COMPLETED,
+                    pageCount = totalPagesEstimate,
+                    pages = memoryPagesOut,
+                    note = "Extracted embedded text from $emitted of $totalPagesEstimate page(s)."
+                )
+            } else {
+                ExtractionResult(
+                    status = ExtractionStatus.NO_TEXT_FOUND,
+                    pageCount = totalPagesEstimate,
+                    pages = emptyList(),
+                    note = "No selectable text found. This appears to be a scanned or image-based PDF."
+                )
+            }
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = totalPagesEstimate,
+                pages = emptyList(),
+                note = "Insufficient memory while reading this PDF."
+            )
+        } catch (_: Throwable) {
+            ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = totalPagesEstimate,
+                pages = emptyList(),
+                note = "Unable to read PDF structure locally."
+            )
+        }
+    }
+
+    /**
+     * Scans the PDF sequentially in 256 KB chunks without loading the whole file in memory.
+     * Records compact offsets and classification flags per object.
+     */
+    private fun indexObjectsStreaming(
+        raf: RandomAccessFile,
+        fileLength: Long,
+        onProgress: (Float) -> Unit
+    ): LinkedHashMap<Int, ObjIndex> {
+        val result = LinkedHashMap<Int, ObjIndex>()
+        val chunkBuf = ByteArray(SCAN_CHUNK_BYTES)
+        var filePos = 0L
+
+        while (filePos < fileLength) {
+            val remaining = fileLength - filePos
+            val toRead = minOf(SCAN_CHUNK_BYTES.toLong(), remaining).toInt()
+            raf.seek(filePos)
+            raf.readFully(chunkBuf, 0, toRead)
+
+            var scanIdx = 0
+            while (scanIdx < toRead) {
+                val objRel = findBytes(chunkBuf, OBJ_TOKEN, scanIdx, toRead)
+                if (objRel < 0) break
+
+                val headerEnd = objRel + OBJ_TOKEN.size
+                // Ensure we have full boundary context unless we are at EOF
+                if (headerEnd >= toRead && filePos + toRead < fileLength) break
+
+                val parsedHeader = parseObjHeaderBefore(chunkBuf, objRel)
+                if (parsedHeader != null) {
+                    val objId = parsedHeader
+                    val dictStartAbs = filePos + headerEnd
+                    // Read a compact window (up to 32 KB) right after "obj" to classify dict & locate "stream" / "endobj"
+                    val dictInfo = inspectObjectHeader(raf, fileLength, dictStartAbs)
+                    if (dictInfo != null) {
+                        val existing = result[objId]
+                        if (existing == null || dictInfo.flags != 0 || dictInfo.streamOffset != null) {
+                            result[objId] = ObjIndex(
+                                id = objId,
+                                dictOffset = dictStartAbs,
+                                dictLen = dictInfo.dictLen,
+                                streamOffset = dictInfo.streamOffset,
+                                streamLen = dictInfo.streamLen,
+                                flags = dictInfo.flags
+                            )
+                        }
+                        // Fast-forward past binary stream payloads inside current chunk when possible
+                        val jumpTargetAbs = when {
+                            dictInfo.streamOffset != null && dictInfo.streamLen != null ->
+                                dictInfo.streamOffset + dictInfo.streamLen + 9L
+                            else -> dictStartAbs + dictInfo.dictLen
+                        }
+                        if (jumpTargetAbs > filePos + headerEnd && jumpTargetAbs < filePos + toRead) {
+                            scanIdx = (jumpTargetAbs - filePos).toInt()
+                            continue
+                        }
+                    }
+                }
+                scanIdx = headerEnd
+            }
+
+            onProgress((filePos.toFloat() / fileLength.coerceAtLeast(1L)).coerceIn(0f, 1f))
+            if (filePos + toRead >= fileLength) break
+            // Step forward with small overlap so headers spanning a chunk boundary aren't missed
+            filePos += (toRead - SCAN_OVERLAP_BYTES).coerceAtLeast(1)
+        }
+
         return result
     }
 
-    private fun isStreamKeyword(text: String, idx: Int): Boolean {
-        val beforeOk = idx == 0 || !text[idx - 1].isLetterOrDigit()
-        val afterIdx = idx + "stream".length
-        val afterOk = afterIdx < text.length && (text[afterIdx] == '\n' || text[afterIdx] == '\r')
-        return beforeOk && afterOk
+    private data class InspectedHeader(
+        val dictLen: Int,
+        val streamOffset: Long?,
+        val streamLen: Int?,
+        val flags: Int
+    )
+
+    private fun inspectObjectHeader(
+        raf: RandomAccessFile,
+        fileLength: Long,
+        dictStartAbs: Long
+    ): InspectedHeader? {
+        if (dictStartAbs >= fileLength) return null
+        val peekLen = minOf(MAX_DICT_BYTES.toLong(), fileLength - dictStartAbs).toInt()
+        val peek = ByteArray(peekLen)
+        val savedPos = raf.filePointer
+        raf.seek(dictStartAbs)
+        raf.readFully(peek)
+
+        val endObjIdx = findBytes(peek, ENDOBJ_TOKEN, 0, peekLen)
+        val streamIdx = findStreamKeyword(peek, 0, if (endObjIdx >= 0) endObjIdx else peekLen)
+
+        val result = if (streamIdx >= 0) {
+            val dictStr = String(peek, 0, streamIdx, Charsets.ISO_8859_1)
+            val flags = classifyDictFlags(dictStr)
+            var dataStart = streamIdx + STREAM_TOKEN.size
+            if (dataStart < peekLen && peek[dataStart] == '\r'.code.toByte()) dataStart++
+            if (dataStart < peekLen && peek[dataStart] == '\n'.code.toByte()) dataStart++
+            val streamOffsetAbs = dictStartAbs + dataStart
+
+            val declaredLen = parseDeclaredStreamLength(dictStr)
+            val streamLen = if (declaredLen != null && declaredLen in 0..MAX_SINGLE_STREAM_READ_BYTES &&
+                streamOffsetAbs + declaredLen <= fileLength
+            ) {
+                declaredLen
+            } else {
+                // Only scan forward for endstream on small non-image streams
+                if ((flags and FLAG_IMAGE) != 0) {
+                    null
+                } else {
+                    findEndStreamBounded(raf, fileLength, streamOffsetAbs, MAX_STREAM_SCAN_BYTES)
+                }
+            }
+
+            InspectedHeader(
+                dictLen = streamIdx,
+                streamOffset = streamOffsetAbs,
+                streamLen = streamLen,
+                flags = flags
+            )
+        } else if (endObjIdx >= 0) {
+            val dictStr = String(peek, 0, endObjIdx, Charsets.ISO_8859_1)
+            InspectedHeader(
+                dictLen = endObjIdx,
+                streamOffset = null,
+                streamLen = null,
+                flags = classifyDictFlags(dictStr)
+            )
+        } else {
+            val dictStr = String(peek, 0, peekLen, Charsets.ISO_8859_1)
+            InspectedHeader(
+                dictLen = peekLen,
+                streamOffset = null,
+                streamLen = null,
+                flags = classifyDictFlags(dictStr)
+            )
+        }
+
+        raf.seek(savedPos)
+        return result
     }
 
-    private fun trimTrailingCrlf(bytes: ByteArray, start: Int, end: Int): Int {
-        var e = end
-        if (e > start && bytes[e - 1] == '\n'.code.toByte()) e--
-        if (e > start && bytes[e - 1] == '\r'.code.toByte()) e--
-        return e
+    private fun classifyDictFlags(dict: String): Int {
+        var flags = 0
+        if (dict.contains("/Subtype /Image") ||
+            dict.contains("/Subtype/Image") ||
+            dict.contains("/DCTDecode") ||
+            dict.contains("/JPXDecode") ||
+            dict.contains("/JBIG2Decode") ||
+            dict.contains("/CCITTFaxDecode")
+        ) {
+            flags = flags or FLAG_IMAGE
+        }
+        if (dict.contains("FlateDecode")) {
+            flags = flags or FLAG_FLATE
+        }
+        if (PAGE_TYPE_REGEX.containsMatchIn(dict) && !PAGES_TYPE_REGEX.containsMatchIn(dict)) {
+            flags = flags or FLAG_PAGE
+        }
+        if (dict.contains("/ObjStm")) {
+            flags = flags or FLAG_OBJSTM
+        }
+        if (dict.contains("/ToUnicode")) {
+            flags = flags or FLAG_TOUNICODE_OWNER
+        }
+        if (dict.contains("/FontFile")) {
+            flags = flags or FLAG_FONT_STREAM
+        }
+        if (dict.contains("/Encrypt")) {
+            flags = flags or FLAG_ENCRYPT
+        }
+        return flags
     }
+
+    private fun parseDeclaredStreamLength(dict: String): Int? {
+        val m = LENGTH_DIRECT_REGEX.find(dict) ?: return null
+        return m.groupValues[1].toIntOrNull()
+    }
+
+    private fun findEndStreamBounded(
+        raf: RandomAccessFile,
+        fileLength: Long,
+        streamStartAbs: Long,
+        maxScanBytes: Int
+    ): Int? {
+        val scanLimit = minOf(maxScanBytes.toLong(), fileLength - streamStartAbs).toInt()
+        if (scanLimit <= 0) return null
+        val buf = ByteArray(scanLimit)
+        raf.seek(streamStartAbs)
+        raf.readFully(buf)
+        val idx = findBytes(buf, ENDSTREAM_TOKEN, 0, scanLimit)
+        if (idx < 0) return null
+        var trimmed = idx
+        if (trimmed > 0 && buf[trimmed - 1] == '\n'.code.toByte()) trimmed--
+        if (trimmed > 0 && buf[trimmed - 1] == '\r'.code.toByte()) trimmed--
+        return trimmed.coerceAtLeast(0)
+    }
+
+    private fun parseObjHeaderBefore(buf: ByteArray, objTokenStart: Int): Int? {
+        // Expect "<id> <gen> obj" with whitespace around id/gen/obj
+        if (objTokenStart < 4) return null
+        var i = objTokenStart - 1
+        // Skip whitespace before "obj"
+        if (buf[i] != ' '.code.toByte() && buf[i] != '\n'.code.toByte() &&
+            buf[i] != '\r'.code.toByte() && buf[i] != '\t'.code.toByte()
+        ) return null
+        while (i >= 0 && isAsciiWs(buf[i])) i--
+        // Skip generation digits
+        val genEnd = i
+        while (i >= 0 && buf[i] in '0'.code.toByte()..'9'.code.toByte()) i--
+        if (i == genEnd) return null
+        // Skip whitespace between id and gen
+        if (i < 0 || !isAsciiWs(buf[i])) return null
+        while (i >= 0 && isAsciiWs(buf[i])) i--
+        // Read object id digits
+        val idEnd = i
+        while (i >= 0 && buf[i] in '0'.code.toByte()..'9'.code.toByte()) i--
+        if (i == idEnd) return null
+        // Ensure boundary before id (start of buffer or delimiter/whitespace)
+        if (i >= 0 && buf[i] in '0'.code.toByte()..'9'.code.toByte()) return null
+        val idStr = String(buf, i + 1, idEnd - i, Charsets.ISO_8859_1)
+        return idStr.toIntOrNull()?.takeIf { it > 0 }
+    }
+
+    private fun hasEncryptInDicts(raf: RandomAccessFile, objects: Map<Int, ObjIndex>): Boolean {
+        for (obj in objects.values) {
+            if ((obj.flags and FLAG_ENCRYPT) != 0) {
+                val dict = readSliceAsLatin1(raf, obj.dictOffset, obj.dictLen.coerceAtMost(2048)) ?: continue
+                if (ENCRYPT_REGEX.containsMatchIn(dict)) return true
+            }
+        }
+        return false
+    }
+
+    private fun parseObjStmObjects(raf: RandomAccessFile, stm: ObjIndex): List<InlinePageDict> {
+        val dict = readSliceAsLatin1(raf, stm.dictOffset, stm.dictLen.coerceAtMost(2048)) ?: return emptyList()
+        val firstOffset = OBJSTM_FIRST_REGEX.find(dict)?.groupValues?.get(1)?.toIntOrNull() ?: return emptyList()
+        val decoded = decodeStreamSafe(raf, stm, MAX_OBJSTM_DECOMPRESSED_BYTES) ?: return emptyList()
+        if (firstOffset !in 1 until decoded.length) return emptyList()
+
+        val headerTokens = decoded.substring(0, firstOffset).trim().split(Regex("\\s+"))
+        val pairs = mutableListOf<Pair<Int, Int>>()
+        var k = 0
+        while (k + 1 < headerTokens.size) {
+            val objId = headerTokens[k].toIntOrNull()
+            val relOff = headerTokens[k + 1].toIntOrNull()
+            if (objId != null && relOff != null && relOff >= 0) {
+                pairs.add(objId to (firstOffset + relOff))
+            }
+            k += 2
+        }
+        if (pairs.isEmpty()) return emptyList()
+
+        val out = mutableListOf<InlinePageDict>()
+        pairs.forEachIndexed { idx, (id, start) ->
+            val end = if (idx + 1 < pairs.size) {
+                pairs[idx + 1].second.coerceIn(start, decoded.length)
+            } else {
+                decoded.length
+            }
+            if (start in 0 until end && end - start <= MAX_DICT_BYTES) {
+                val body = decoded.substring(start, end)
+                if (body.contains("/Page") || body.contains("/ToUnicode")) {
+                    out.add(InlinePageDict(id, body))
+                }
+            }
+        }
+        return out
+    }
+
+    private fun buildCMapStreaming(
+        raf: RandomAccessFile,
+        objects: Map<Int, ObjIndex>,
+        explicitRefs: Set<Int>
+    ): Map<String, String> {
+        val map = HashMap<String, String>()
+        val candidates = if (explicitRefs.isNotEmpty()) {
+            explicitRefs.mapNotNull { objects[it] }
+        } else {
+            objects.values.filter {
+                it.streamOffset != null &&
+                    it.streamLen != null &&
+                    it.streamLen in 8..MAX_CMAP_COMPRESSED_BYTES &&
+                    (it.flags and FLAG_IMAGE) == 0 &&
+                    (it.flags and FLAG_OBJSTM) == 0 &&
+                    (it.flags and FLAG_FONT_STREAM) == 0
+            }.take(MAX_CMAP_SCAN_CANDIDATES)
+        }
+
+        for (obj in candidates) {
+            if (map.size >= MAX_CMAP_ENTRIES) break
+            if ((obj.flags and FLAG_IMAGE) != 0) continue
+            if ((obj.streamLen ?: 0) > MAX_CMAP_COMPRESSED_BYTES) continue
+            val decoded = try {
+                decodeStreamSafe(raf, obj, MAX_CMAP_DECOMPRESSED_BYTES) ?: continue
+            } catch (_: OutOfMemoryError) {
+                System.gc()
+                continue
+            }
+            if (!decoded.contains("beginbfchar") && !decoded.contains("beginbfrange")) continue
+
+            for (match in BFCHAR_REGEX.findAll(decoded)) {
+                if (map.size >= MAX_CMAP_ENTRIES) break
+                val srcHex = match.groupValues[1].uppercase()
+                val dst = decodeHexToUnicode(match.groupValues[2])
+                if (dst.isNotEmpty()) map[srcHex] = dst
+            }
+            for (match in BFRANGE_REGEX.findAll(decoded)) {
+                if (map.size >= MAX_CMAP_ENTRIES) break
+                val startHex = match.groupValues[1].uppercase()
+                val endHex = match.groupValues[2].uppercase()
+                val targetHex = match.groupValues[3].uppercase()
+                val startVal = startHex.toIntOrNull(16) ?: continue
+                val endVal = endHex.toIntOrNull(16) ?: continue
+                val targetStart = targetHex.toIntOrNull(16) ?: continue
+                if (endVal < startVal || endVal - startVal > 512) continue
+                val hexLen = startHex.length
+                for (code in startVal..endVal) {
+                    if (map.size >= MAX_CMAP_ENTRIES) break
+                    val key = code.toString(16).uppercase().padStart(hexLen, '0')
+                    val unicodeVal = targetStart + (code - startVal)
+                    map[key] = String(Character.toChars(unicodeVal))
+                }
+            }
+        }
+        return map
+    }
+
+    private fun readSliceAsLatin1(raf: RandomAccessFile, offset: Long, len: Int): String? {
+        if (len <= 0 || offset < 0) return null
+        return runCatching {
+            val fileLen = raf.length()
+            if (offset >= fileLen) return null
+            val safeLen = minOf(len.toLong(), fileLen - offset).toInt()
+            val buf = ByteArray(safeLen)
+            raf.seek(offset)
+            raf.readFully(buf)
+            String(buf, Charsets.ISO_8859_1)
+        }.getOrNull()
+    }
+
+    private fun decodeStreamSafe(
+        raf: RandomAccessFile,
+        obj: ObjIndex,
+        maxDecompressedBytes: Int
+    ): String? {
+        val offset = obj.streamOffset ?: return null
+        val len = obj.streamLen ?: return null
+        if (len <= 0 || len > MAX_SINGLE_STREAM_READ_BYTES) return null
+
+        val rawSlice = ByteArray(len)
+        val ok = runCatching {
+            if (offset + len > raf.length()) return null
+            raf.seek(offset)
+            raf.readFully(rawSlice)
+            true
+        }.getOrDefault(false)
+        if (!ok) return null
+
+        val decodedBytes = if ((obj.flags and FLAG_FLATE) != 0) {
+            inflateZlib(rawSlice, maxDecompressedBytes) ?: return null
+        } else {
+            if (rawSlice.size > maxDecompressedBytes) rawSlice.copyOf(maxDecompressedBytes) else rawSlice
+        }
+        return String(decodedBytes, Charsets.ISO_8859_1)
+    }
+
+    private fun inflateZlib(input: ByteArray, maxDecompressedBytes: Int): ByteArray? {
+        val inflater = Inflater()
+        return try {
+            inflater.setInput(input)
+            val initialCap = (input.size * 2).coerceIn(1024, 64 * 1024)
+            val out = ByteArrayOutputStream(initialCap)
+            val buf = ByteArray(8192)
+            var total = 0
+            while (!inflater.finished() && total < maxDecompressedBytes) {
+                val count = inflater.inflate(buf)
+                if (count == 0) {
+                    if (inflater.needsInput() || inflater.needsDictionary()) break
+                }
+                val allowed = minOf(count, maxDecompressedBytes - total)
+                out.write(buf, 0, allowed)
+                total += allowed
+            }
+            out.toByteArray()
+        } catch (_: OutOfMemoryError) {
+            System.gc()
+            null
+        } catch (_: Throwable) {
+            null
+        } finally {
+            inflater.end()
+        }
+    }
+
+    private fun findStreamKeyword(buf: ByteArray, start: Int, endExclusive: Int): Int {
+        var idx = start
+        while (idx < endExclusive) {
+            val found = findBytes(buf, STREAM_TOKEN, idx, endExclusive)
+            if (found < 0) return -1
+            val beforeOk = found == 0 || !buf[found - 1].toInt().toChar().isLetterOrDigit()
+            val afterIdx = found + STREAM_TOKEN.size
+            val afterOk = afterIdx < buf.size && (buf[afterIdx] == '\n'.code.toByte() || buf[afterIdx] == '\r'.code.toByte())
+            if (beforeOk && afterOk) return found
+            idx = found + 1
+        }
+        return -1
+    }
+
+    private fun findBytes(haystack: ByteArray, needle: ByteArray, start: Int, endExclusive: Int): Int {
+        val limit = endExclusive - needle.size
+        var i = start
+        while (i <= limit) {
+            if (haystack[i] == needle[0]) {
+                var match = true
+                for (j in 1 until needle.size) {
+                    if (haystack[i + j] != needle[j]) {
+                        match = false
+                        break
+                    }
+                }
+                if (match) return i
+            }
+            i++
+        }
+        return -1
+    }
+
+    private fun isAsciiWs(b: Byte): Boolean =
+        b == ' '.code.toByte() || b == '\n'.code.toByte() || b == '\r'.code.toByte() || b == '\t'.code.toByte()
 
     private fun extractContentRefs(pageDict: String): List<Int> {
         val refs = mutableListOf<Int>()
@@ -224,72 +980,6 @@ class PdfStreamTextExtractor {
             singleMatch.groupValues[1].toIntOrNull()?.let(refs::add)
         }
         return refs
-    }
-
-    private fun decodeStreamBytes(obj: PdfObj, rawBytes: ByteArray): String? {
-        val start = obj.streamStart ?: return null
-        val end = obj.streamEnd ?: return null
-        if (end <= start || end > rawBytes.size) return null
-
-        val slice = rawBytes.copyOfRange(start, end)
-        val decodedBytes = if (obj.dict.contains("FlateDecode")) {
-            inflateZlib(slice) ?: return null
-        } else {
-            slice
-        }
-        return String(decodedBytes, Charsets.ISO_8859_1)
-    }
-
-    private fun inflateZlib(input: ByteArray): ByteArray? {
-        return runCatching {
-            val inflater = Inflater()
-            inflater.setInput(input)
-            val out = ByteArrayOutputStream(input.size.coerceAtMost(64 * 1024) * 2)
-            val buf = ByteArray(8192)
-            var total = 0
-            while (!inflater.finished() && total < MAX_DECOMPRESSED_STREAM_BYTES) {
-                val count = inflater.inflate(buf)
-                if (count == 0) {
-                    if (inflater.needsInput() || inflater.needsDictionary()) break
-                }
-                out.write(buf, 0, count)
-                total += count
-            }
-            inflater.end()
-            out.toByteArray()
-        }.getOrNull()
-    }
-
-    private fun buildCombinedToUnicodeCMap(objects: Map<Int, PdfObj>, rawBytes: ByteArray): Map<String, String> {
-        val map = HashMap<String, String>()
-        for (obj in objects.values) {
-            if (obj.streamStart == null || obj.streamEnd == null) continue
-            val decoded = decodeStreamBytes(obj, rawBytes) ?: continue
-            if (!decoded.contains("beginbfchar") && !decoded.contains("beginbfrange")) continue
-
-            for (match in BFCHAR_REGEX.findAll(decoded)) {
-                val srcHex = match.groupValues[1].uppercase()
-                val dst = decodeHexToUnicode(match.groupValues[2])
-                if (dst.isNotEmpty()) map[srcHex] = dst
-            }
-
-            for (match in BFRANGE_REGEX.findAll(decoded)) {
-                val startHex = match.groupValues[1].uppercase()
-                val endHex = match.groupValues[2].uppercase()
-                val targetHex = match.groupValues[3].uppercase()
-                val startVal = startHex.toIntOrNull(16) ?: continue
-                val endVal = endHex.toIntOrNull(16) ?: continue
-                val targetStart = targetHex.toIntOrNull(16) ?: continue
-                if (endVal - startVal > 512) continue
-                val hexLen = startHex.length
-                for (code in startVal..endVal) {
-                    val key = code.toString(16).uppercase().padStart(hexLen, '0')
-                    val unicodeVal = targetStart + (code - startVal)
-                    map[key] = String(Character.toChars(unicodeVal))
-                }
-            }
-        }
-        return map
     }
 
     private fun extractTextFromContentStream(stream: String, cMap: Map<String, String>): String {
@@ -498,15 +1188,46 @@ class PdfStreamTextExtractor {
     }
 
     companion object {
-        private const val MAX_IN_MEMORY_PDF_BYTES = 24 * 1024 * 1024
-        private const val MAX_DECOMPRESSED_STREAM_BYTES = 4 * 1024 * 1024
+        private const val DEFAULT_PAGE_PACE_MS = 25L
+        private const val SCAN_CHUNK_BYTES = 256 * 1024
+        private const val SCAN_OVERLAP_BYTES = 256
+        private const val MAX_DICT_BYTES = 16 * 1024
+        private const val MAX_SINGLE_STREAM_READ_BYTES = 2 * 1024 * 1024
+        private const val MAX_STREAM_SCAN_BYTES = 1024 * 1024
+        private const val MAX_DECOMPRESSED_CONTENT_BYTES = 2 * 1024 * 1024
+        private const val MAX_CMAP_COMPRESSED_BYTES = 96 * 1024
+        private const val MAX_CMAP_DECOMPRESSED_BYTES = 512 * 1024
+        private const val MAX_CMAP_SCAN_CANDIDATES = 80
+        private const val MAX_CMAP_ENTRIES = 8_000
+        private const val MAX_OBJSTM_COMPRESSED_BYTES = 512 * 1024
+        private const val MAX_OBJSTM_DECOMPRESSED_BYTES = 1024 * 1024
+        private const val MAX_OBJSTM_COUNT = 60
+        private const val MAX_FALLBACK_STREAM_COMPRESSED_BYTES = 512 * 1024
+        private const val MAX_FALLBACK_STREAMS = 300
+        private const val MAX_CONTENTS_REFS_PER_PAGE = 24
+        private const val MAX_SAMPLE_PAGES_IN_MEMORY = 5
 
-        private val OBJ_HEADER_REGEX = Regex("""(\d+)\s+\d+\s+obj\b""")
+        private const val FLAG_IMAGE = 1 shl 0
+        private const val FLAG_FLATE = 1 shl 1
+        private const val FLAG_PAGE = 1 shl 2
+        private const val FLAG_OBJSTM = 1 shl 3
+        private const val FLAG_TOUNICODE_OWNER = 1 shl 4
+        private const val FLAG_FONT_STREAM = 1 shl 5
+        private const val FLAG_ENCRYPT = 1 shl 6
+
+        private val OBJ_TOKEN = "obj".toByteArray(Charsets.ISO_8859_1)
+        private val ENDOBJ_TOKEN = "endobj".toByteArray(Charsets.ISO_8859_1)
+        private val STREAM_TOKEN = "stream".toByteArray(Charsets.ISO_8859_1)
+        private val ENDSTREAM_TOKEN = "endstream".toByteArray(Charsets.ISO_8859_1)
+
         private val PAGE_TYPE_REGEX = Regex("""/Type\s*/Page\b""")
         private val PAGES_TYPE_REGEX = Regex("""/Type\s*/Pages\b""")
         private val CONTENTS_ARRAY_REGEX = Regex("""/Contents\s*\[([^\]]+)]""")
         private val CONTENTS_SINGLE_REGEX = Regex("""/Contents\s+(\d+)\s+\d+\s+R""")
         private val REF_REGEX = Regex("""(\d+)\s+\d+\s+R""")
+        private val TOUNICODE_REF_REGEX = Regex("""/ToUnicode\s+(\d+)\s+\d+\s+R""")
+        private val LENGTH_DIRECT_REGEX = Regex("""/Length\s+(\d+)(?!\s+\d+\s+R)""")
+        private val OBJSTM_FIRST_REGEX = Regex("""/First\s+(\d+)""")
         private val BFCHAR_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
         private val BFRANGE_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
         private val ENCRYPT_REGEX = Regex("""/Encrypt\s+\d+\s+\d+\s+R|/Encrypt\s*<<""")

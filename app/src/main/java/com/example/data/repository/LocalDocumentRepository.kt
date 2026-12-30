@@ -251,9 +251,13 @@ class LocalDocumentRepository(
             }
         }
 
-    override suspend fun reExtractDocument(documentId: String) = withContext(Dispatchers.IO) {
+    override suspend fun reExtractDocument(documentId: String, enhancedHandwriting: Boolean) = withContext(Dispatchers.IO) {
         val doc = documentDao.getById(documentId) ?: return@withContext
-        processingManager.enqueueExtraction(doc.id, doc.title)
+        processingManager.enqueueExtraction(
+            documentId = doc.id,
+            documentTitle = doc.title,
+            enhancedHandwriting = enhancedHandwriting
+        )
     }
 
     override suspend fun deleteDocument(documentId: String) = withContext(Dispatchers.IO) {
