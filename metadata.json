@@ -1,0 +1,6 @@
+{
+  "name": "DocVault",
+  "description": "Privacy-first, offline-first local document manager with PDF text extraction, FTS search, SHA-256 deduplication, and encrypted local backups.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
