@@ -11,6 +11,7 @@ import androidx.credentials.GetCredentialRequest
 import androidx.credentials.GetCredentialResponse
 import androidx.credentials.exceptions.GetCredentialCancellationException
 import androidx.credentials.exceptions.NoCredentialException
+import com.example.R
 import com.google.android.libraries.identity.googleid.GetGoogleIdOption
 import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
@@ -42,13 +43,12 @@ object GoogleAuthHelper {
     fun currentUser(): FirebaseUser? = runCatching { Firebase.auth.currentUser }.getOrNull()
 
     private fun resolveWebClientId(context: Context): String? {
-        val resId = context.resources.getIdentifier(
-            "default_web_client_id",
-            "string",
-            context.packageName
-        )
-        if (resId == 0) return null
-        return context.getString(resId).trim().ifBlank { null }
+        return try {
+            context.getString(R.string.default_web_client_id).trim().ifBlank { null }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to read R.string.default_web_client_id", e)
+            null
+        }
     }
 
     suspend fun attemptAutoSignIn(context: Context): FirebaseUser? {
@@ -96,6 +96,7 @@ object GoogleAuthHelper {
             val response = credentialManager.getCredential(activity, request)
             handleCredentialResponse(response)
         } catch (e: GetCredentialCancellationException) {
+            Log.w(TAG, "Google Sign-In cancelled or dismissed: ${e.message}", e)
             Result.failure(Exception("Sign-in cancelled."))
         } catch (e: CancellationException) {
             throw e

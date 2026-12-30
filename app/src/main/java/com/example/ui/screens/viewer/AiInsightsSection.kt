@@ -556,9 +556,9 @@ fun AiInsightsCard(
                     )
                     Text(
                         text = if (isSignedIn) {
-                            "Stores structured tags, description & logs only. Original file stays on this phone."
+                            "Saves tags, description & fields to your Google account only (no real PDF/image stored). Restores only with the same email."
                         } else {
-                            "Sign in with Google to save structured metadata in your private Firestore database."
+                            "Sign in with Google to save extracted data under your email. Actual PDF/image files are never uploaded."
                         },
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

@@ -209,7 +209,7 @@ class DocumentViewerViewModel(
                 val res = cloudRepo.syncDocumentIntelligence(detail, activeCatName)
                 if (res.isSuccess) {
                     repository.updateCloudSyncStatus(documentId, CloudSyncStatus.SYNCED)
-                    feedbackMessage.value = "Structured metadata synced to your private Cloud Database (original file stayed on-device)."
+                    feedbackMessage.value = "Document data synced to your Google account (no original file uploaded). It will restore only when you sign in with this same email."
                 } else {
                     repository.updateCloudSyncStatus(documentId, CloudSyncStatus.SYNC_ERROR)
                     feedbackMessage.value = res.exceptionOrNull()?.message ?: "Cloud sync failed."

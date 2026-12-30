@@ -7,12 +7,14 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.data.backup.EncryptedBackupManager
 import com.example.data.cloud.CloudAccountState
+import com.example.data.cloud.CloudDocumentSummary
 import com.example.data.cloud.CloudIntelligenceRepository
 import com.example.data.intelligence.DeviceAiCapabilityInspector
 import com.example.data.preferences.SettingsPreferences
 import com.example.domain.intelligence.CloudAIProvider
 import com.example.domain.model.AiProviderMode
 import com.example.domain.model.Category
+import com.example.domain.model.CloudSyncStatus
 import com.example.domain.model.DeviceAiCapabilityReport
 import com.example.domain.model.IntegrityReport
 import com.example.domain.model.ProcessingJob
@@ -26,6 +28,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -42,6 +45,7 @@ data class SettingsUiState(
     val cloudAiAvailable: Boolean = false,
     val cloudAiStatusNote: String = "Gemini Cloud Multimodal AI available on request.",
     val cloudAccount: CloudAccountState = CloudAccountState(),
+    val cloudDocuments: List<CloudDocumentSummary> = emptyList(),
     val consentedDatasetCount: Int = 0,
     val isBusy: Boolean = false,
     val statusMessage: String? = null,
@@ -78,9 +82,10 @@ class SettingsViewModel(
             preferences.autoAnalyzeAiEnabled,
             preferences.aiProviderMode,
             repository.observeConsentedDatasetCount(),
-            cloudRepository?.accountState ?: fallbackAccount
-        ) { autoAi, mode, datasetCount, account ->
-            AiAndCloudPrefs(autoAi, mode, datasetCount, account)
+            cloudRepository?.accountState ?: fallbackAccount,
+            cloudRepository?.observeCloudDocuments() ?: flowOf(emptyList())
+        ) { autoAi, mode, datasetCount, account, cloudDocs ->
+            AiAndCloudPrefs(autoAi, mode, datasetCount, account, cloudDocs)
         },
         isBusy,
         statusMessage,
@@ -99,6 +104,7 @@ class SettingsViewModel(
             cloudAiStatusNote = cloudAIProvider?.unavailableReason
                 ?: "Gemini Multimodal AI ready (explicit consent required before any upload).",
             cloudAccount = aiPrefs.account,
+            cloudDocuments = aiPrefs.cloudDocs,
             consentedDatasetCount = aiPrefs.datasetCount,
             isBusy = busy,
             statusMessage = msg,
@@ -122,7 +128,8 @@ class SettingsViewModel(
         val autoAi: Boolean,
         val mode: AiProviderMode,
         val datasetCount: Int,
-        val account: CloudAccountState
+        val account: CloudAccountState,
+        val cloudDocs: List<CloudDocumentSummary>
     )
 
     fun setThemePreference(pref: ThemePreference) {
@@ -160,6 +167,65 @@ class SettingsViewModel(
             GoogleAuthHelper.signOut(context)
             cloudRepository?.refreshAccountState()
             statusMessage.value = "Signed out of Cloud Database. Local vault stays on this device."
+            isBusy.value = false
+        }
+    }
+
+    fun syncAllAnalyzedMetadataToCloud() {
+        val cloudRepo = cloudRepository ?: return
+        viewModelScope.launch {
+            isBusy.value = true
+            try {
+                if (!cloudRepo.accountState.value.isSignedIn) {
+                    statusMessage.value = "Sign in with Google first to sync your metadata."
+                    return@launch
+                }
+                val docs = repository.allDocuments.first()
+                val cats = repository.categories.first()
+                var synced = 0
+                var skipped = 0
+                var failed = 0
+                for (doc in docs) {
+                    val detail = repository.observeDocumentDetail(doc.id).first() ?: continue
+                    val intel = detail.intelligenceBundle.intelligence
+                    if (intel == null) {
+                        skipped++
+                        continue
+                    }
+                    val catName = cats.firstOrNull { it.id == (intel.categoryId ?: doc.categoryId) }?.name
+                        ?: doc.categoryName
+                    val res = cloudRepo.syncDocumentIntelligence(detail, catName)
+                    if (res.isSuccess) {
+                        repository.updateCloudSyncStatus(doc.id, CloudSyncStatus.SYNCED)
+                        synced++
+                    } else {
+                        repository.updateCloudSyncStatus(doc.id, CloudSyncStatus.SYNC_ERROR)
+                        failed++
+                    }
+                }
+                statusMessage.value = buildString {
+                    append("Synced $synced record(s) to your Google account (no original files uploaded).")
+                    if (skipped > 0) append(" Skipped $skipped unanalyzed.")
+                    if (failed > 0) append(" $failed failed.")
+                }
+            } finally {
+                isBusy.value = false
+            }
+        }
+    }
+
+    fun deleteCloudDocumentRecord(localDocumentId: String) {
+        val cloudRepo = cloudRepository ?: return
+        viewModelScope.launch {
+            isBusy.value = true
+            val res = cloudRepo.deleteCloudDocument(localDocumentId)
+            statusMessage.value = res.fold(
+                onSuccess = {
+                    repository.updateCloudSyncStatus(localDocumentId, CloudSyncStatus.LOCAL_ONLY)
+                    "Removed cloud metadata record. Local file stays on this device."
+                },
+                onFailure = { it.message ?: "Could not remove cloud record." }
+            )
             isBusy.value = false
         }
     }

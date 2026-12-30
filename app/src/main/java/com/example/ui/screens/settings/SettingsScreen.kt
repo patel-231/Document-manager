@@ -17,11 +17,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
+import androidx.compose.material.icons.outlined.CloudDownload
+import androidx.compose.material.icons.outlined.CloudUpload
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.NotificationsActive
@@ -59,6 +63,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.cloud.CloudDocumentSummary
 import com.example.domain.model.JobStatus
 import com.example.domain.model.ThemePreference
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -83,6 +88,7 @@ fun SettingsScreen(
     var showAddCategoryDialog by remember { mutableStateOf(false) }
     var showClearConfirmDialog by remember { mutableStateOf(false) }
     var showDeleteDatasetConfirm by remember { mutableStateOf(false) }
+    var showCloudRecordsDialog by remember { mutableStateOf(false) }
 
     val exportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/octet-stream")
@@ -187,7 +193,7 @@ fun SettingsScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Originals stay inside private app storage and are never uploaded automatically. Optional Cloud Gemini vision and Cloud Database sync only run when you explicitly opt in.",
+                                text = "Original PDFs and images stay on this device and are never stored in Google sync. When you sign in with Google, only extracted document data (titles, descriptions, tags, and fields) syncs privately to your account so it comes back when you sign in with the same email.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onTertiaryContainer.copy(alpha = 0.85f)
                             )
@@ -196,26 +202,77 @@ fun SettingsScreen(
                 }
             }
 
-            // Cloud Database & Consented Dataset
+            // Cloud Database & Google Account Sync
             item {
-                SettingsCard(title = "Cloud Database & Dataset") {
+                SettingsCard(title = "Google Account Sync & Backup") {
                     Text(
                         text = if (state.cloudAccount.isSignedIn) {
                             "Signed in as ${state.cloudAccount.email ?: state.cloudAccount.displayName ?: "Google Account"}"
                         } else {
-                            "Not signed in. Local vault works offline without an account; sign in with Google to sync structured metadata or manage consented dataset examples."
+                            "Sign in with Google to back up extracted document data (not real files) privately under your email so it restores whenever you sign back in with that same account."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                     Spacer(modifier = Modifier.height(8.dp))
+                    if (state.cloudAccount.isSignedIn) {
+                        Text(
+                            text = "Synced cloud records for this account: ${state.cloudDocuments.size}",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Only structured metadata, descriptions & keywords are stored here — actual PDFs/images are not uploaded to Google sync.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilledTonalButton(
+                                onClick = { viewModel.syncAllAnalyzedMetadataToCloud() },
+                                enabled = !state.isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_sync_all_metadata_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CloudUpload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Sync All")
+                            }
+                            OutlinedButton(
+                                onClick = { showCloudRecordsDialog = true },
+                                enabled = !state.isBusy,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .testTag("settings_view_cloud_records_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.CloudDownload,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Restore Data")
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(10.dp))
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                        Spacer(modifier = Modifier.height(10.dp))
+                    }
                     Text(
                         text = "Consented dataset examples on this device: ${state.consentedDatasetCount}",
                         style = MaterialTheme.typography.labelLarge,
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "Only items where you explicitly enable \"Contribute to Dataset\" are saved separately for future evaluation. Original PDFs/images are never enrolled.",
+                        text = "Optional opt-in only: items where you enable \"Contribute to Dataset\" are stored separately. Original PDFs/images are never enrolled.",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -844,6 +901,136 @@ fun SettingsScreen(
             }
         )
     }
+
+    if (showCloudRecordsDialog) {
+        CloudBackupRecordsDialog(
+            accountEmail = state.cloudAccount.email ?: state.cloudAccount.displayName ?: "your Google account",
+            records = state.cloudDocuments,
+            isBusy = state.isBusy,
+            onDeleteRecord = { docId -> viewModel.deleteCloudDocumentRecord(docId) },
+            onDismiss = { showCloudRecordsDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun CloudBackupRecordsDialog(
+    accountEmail: String,
+    records: List<CloudDocumentSummary>,
+    isBusy: Boolean,
+    onDeleteRecord: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val dateFormat = remember { SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault()) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Cloud Backup Data") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    text = "Only accessible when signed in as $accountEmail. Stores extracted metadata only — actual PDF/image files are not stored in Google sync.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (records.isEmpty()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Text(
+                            text = "No synced metadata found for this account yet. Tap \"Sync All\" or sync from any document's Details panel.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 320.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(records, key = { it.id }) { item ->
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                color = MaterialTheme.colorScheme.surfaceContainerLow,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = item.title.ifBlank { "Untitled" },
+                                                style = MaterialTheme.typography.titleSmall,
+                                                color = MaterialTheme.colorScheme.onSurface,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${item.category} · ${item.documentType}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                        IconButton(
+                                            onClick = { onDeleteRecord(item.localDocumentId.ifBlank { item.id }) },
+                                            enabled = !isBusy
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.DeleteOutline,
+                                                contentDescription = "Remove cloud backup record",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    if (item.description.isNotBlank()) {
+                                        Text(
+                                            text = item.description,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 3,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    if (item.keywords.isNotEmpty()) {
+                                        Text(
+                                            text = "Keywords: ${item.keywords.joinToString(", ")}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    item.updatedAt?.let { updated ->
+                                        Text(
+                                            text = "Synced ${dateFormat.format(updated)}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        }
+    )
 }
 
 @Composable

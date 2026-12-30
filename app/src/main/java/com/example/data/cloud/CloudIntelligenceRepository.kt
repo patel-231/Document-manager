@@ -20,12 +20,16 @@ import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.IgnoreExtraProperties
 import com.google.firebase.firestore.SetOptions
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
 import java.util.Date
 
@@ -346,44 +350,92 @@ class CloudIntelligenceRepository(private val context: Context) {
         }
     }
 
-    fun observeCloudDocumentCount(): Flow<Int> = callbackFlow {
-        val uid = auth.currentUser?.uid
-        if (uid == null) {
-            trySend(0)
-            awaitClose {}
-            return@callbackFlow
-        }
-        val ref = documentsCol(uid)
-        val reg = ref.addSnapshotListener { snap, error ->
-            if (error != null) {
-                Log.w(TAG, "Cloud doc count listener error: ${error.message}")
-                trySend(0)
-                return@addSnapshotListener
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeCloudDocuments(): Flow<List<CloudDocumentSummary>> =
+        accountState
+            .map { it.uid }
+            .distinctUntilChanged()
+            .flatMapLatest { uid ->
+                callbackFlow {
+                    if (uid.isNullOrBlank()) {
+                        trySend(emptyList())
+                        awaitClose {}
+                        return@callbackFlow
+                    }
+                    val reg = documentsCol(uid).addSnapshotListener { snap, error ->
+                        if (error != null) {
+                            Log.w(TAG, "Cloud documents listener error: ${error.message}")
+                            trySend(emptyList())
+                            return@addSnapshotListener
+                        }
+                        val list = snap?.documents
+                            ?.mapNotNull { it.toCloudDocumentSummary() }
+                            ?.sortedByDescending { it.updatedAt?.time ?: 0L }
+                            .orEmpty()
+                        trySend(list)
+                    }
+                    awaitClose { reg.remove() }
+                }
             }
-            trySend(snap?.size() ?: 0)
+
+    fun observeCloudDocumentCount(): Flow<Int> =
+        observeCloudDocuments().map { it.size }
+
+    suspend fun fetchCloudDocuments(): Result<List<CloudDocumentSummary>> {
+        val uid = runCatching { requireUid() }.getOrElse { return Result.failure(it) }
+        val col = documentsCol(uid)
+        return try {
+            val snap = col.get().await()
+            val list = snap.documents
+                .mapNotNull { it.toCloudDocumentSummary() }
+                .sortedByDescending { it.updatedAt?.time ?: 0L }
+            Result.success(list)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, col.path)
+            Result.failure(e)
         }
-        awaitClose { reg.remove() }
     }
 
-    fun observeDatasetExamples(): Flow<List<CloudDatasetExampleSummary>> = callbackFlow {
-        val uid = auth.currentUser?.uid
-        if (uid == null) {
-            trySend(emptyList())
-            awaitClose {}
-            return@callbackFlow
+    suspend fun deleteCloudDocument(localDocumentId: String): Result<Unit> {
+        val uid = runCatching { requireUid() }.getOrElse { return Result.failure(it) }
+        val docRef = documentsCol(uid).document(sanitizeId(localDocumentId))
+        return try {
+            docRef.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docRef.path)
+            Result.failure(e)
         }
-        val ref = datasetCol(uid)
-        val reg = ref.addSnapshotListener { snap, error ->
-            if (error != null) {
-                Log.w(TAG, "Dataset examples listener error: ${error.message}")
-                trySend(emptyList())
-                return@addSnapshotListener
-            }
-            val list = snap?.documents?.mapNotNull { it.toDatasetSummary() }.orEmpty()
-            trySend(list)
-        }
-        awaitClose { reg.remove() }
     }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeDatasetExamples(): Flow<List<CloudDatasetExampleSummary>> =
+        accountState
+            .map { it.uid }
+            .distinctUntilChanged()
+            .flatMapLatest { uid ->
+                callbackFlow {
+                    if (uid.isNullOrBlank()) {
+                        trySend(emptyList())
+                        awaitClose {}
+                        return@callbackFlow
+                    }
+                    val reg = datasetCol(uid).addSnapshotListener { snap, error ->
+                        if (error != null) {
+                            Log.w(TAG, "Dataset examples listener error: ${error.message}")
+                            trySend(emptyList())
+                            return@addSnapshotListener
+                        }
+                        val list = snap?.documents?.mapNotNull { it.toDatasetSummary() }.orEmpty()
+                        trySend(list)
+                    }
+                    awaitClose { reg.remove() }
+                }
+            }
 
     suspend fun deleteAllUserDatasetExamples(): Result<Int> {
         val uid = runCatching { requireUid() }.getOrElse { return Result.failure(it) }
@@ -399,6 +451,15 @@ class CloudIntelligenceRepository(private val context: Context) {
             handleFirestoreError(e, OperationType.DELETE, datasetCol(uid).path)
             Result.failure(e)
         }
+    }
+
+    private fun DocumentSnapshot.toCloudDocumentSummary(): CloudDocumentSummary? {
+        return runCatching {
+            val raw = toObject(CloudDocumentSummary::class.java) ?: return null
+            val created = getDate("createdAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            val updated = getDate("updatedAt", DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            raw.copy(id = id, createdAt = created, updatedAt = updated)
+        }.getOrNull()
     }
 
     private fun DocumentSnapshot.toDatasetSummary(): CloudDatasetExampleSummary? {
