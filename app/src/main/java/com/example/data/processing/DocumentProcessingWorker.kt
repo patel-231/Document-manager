@@ -190,7 +190,13 @@ class DocumentProcessingWorker(
                                     extractedText = page.text,
                                     isManualEntry = false,
                                     widthPx = page.widthPx,
-                                    heightPx = page.heightPx
+                                    heightPx = page.heightPx,
+                                    extractionMethod = page.extractionMethod.name,
+                                    ocrStatus = page.ocrStatus.name,
+                                    ocrConfidence = page.ocrConfidence,
+                                    watermarkStatus = page.watermarkStatus.name,
+                                    detectedWatermarkText = page.detectedWatermarkText,
+                                    processingError = page.processingError
                                 )
                             )
 
@@ -242,11 +248,53 @@ class DocumentProcessingWorker(
                         continue
                     }
 
+                    // Cross-page repeated header/footer watermark detection & cleanup (low memory: edge lines only)
+                    val savedPageNumbers = pageDao.getPageNumbersForDocument(doc.id)
+                    if (savedPageNumbers.size >= 2) {
+                        val edgeList = ArrayList<com.example.domain.extraction.WatermarkAndQualityDetector.EdgeLines>(savedPageNumbers.size)
+                        for (pNum in savedPageNumbers) {
+                            val row = pageDao.getPage(doc.id, pNum) ?: continue
+                            if (row.isManualEntry || row.extractedText.isBlank()) continue
+                            edgeList.add(com.example.domain.extraction.WatermarkAndQualityDetector.extractEdgeLines(pNum, row.extractedText))
+                        }
+                        val wmVerdict = com.example.domain.extraction.WatermarkAndQualityDetector.detectRepeatedWatermarks(edgeList)
+                        if (wmVerdict.confirmedNormalizedKeys.isNotEmpty() || wmVerdict.possibleNormalizedKeys.isNotEmpty()) {
+                            for (pNum in savedPageNumbers) {
+                                val row = pageDao.getPage(doc.id, pNum) ?: continue
+                                if (row.isManualEntry || row.extractedText.isBlank()) continue
+                                val cleaned = com.example.domain.extraction.WatermarkAndQualityDetector.cleanPageWatermarks(row.extractedText, wmVerdict)
+                                val combinedWmText = buildList {
+                                    row.detectedWatermarkText?.split(" · ")?.map(String::trim)?.filter(String::isNotBlank)?.let(::addAll)
+                                    cleaned.detectedWatermarkText?.split(" · ")?.map(String::trim)?.filter(String::isNotBlank)?.let(::addAll)
+                                }.distinct().joinToString(" · ").ifBlank { null }
+                                val mergedWmStatus = when {
+                                    cleaned.status == com.example.domain.model.WatermarkStatus.CONFIRMED_REMOVED ||
+                                        row.watermarkStatus == com.example.domain.model.WatermarkStatus.CONFIRMED_REMOVED.name ->
+                                        com.example.domain.model.WatermarkStatus.CONFIRMED_REMOVED.name
+                                    cleaned.status == com.example.domain.model.WatermarkStatus.POSSIBLE ->
+                                        com.example.domain.model.WatermarkStatus.POSSIBLE.name
+                                    else -> row.watermarkStatus
+                                }
+                                if (cleaned.cleanedText != row.extractedText || mergedWmStatus != row.watermarkStatus || combinedWmText != row.detectedWatermarkText) {
+                                    pageDao.insert(
+                                        row.copy(
+                                            extractedText = cleaned.cleanedText,
+                                            watermarkStatus = mergedWmStatus,
+                                            detectedWatermarkText = combinedWmText
+                                        )
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     // Reload only first 5 pages for metadata analysis so huge textbooks never spike RAM
                     val samplePageEntities = pageDao.getSamplePages(doc.id, 5)
                     val indexedPagesCount = pageDao.countIndexedPagesForDocument(doc.id)
                     val maxSavedPageNum = pageDao.getMaxPageNumber(doc.id) ?: 0
                     val persistedCount = pageDao.countPagesForDocument(doc.id)
+                    val watermarkCleanedCount = pageDao.countWatermarkCleanedForDocument(doc.id)
+                    val failedOcrCount = pageDao.countFailedOcrPagesForDocument(doc.id)
                     val domainPages = samplePageEntities.map {
                         com.example.domain.extraction.ExtractedPage(
                             pageNumber = it.pageNumber,
@@ -303,10 +351,19 @@ class DocumentProcessingWorker(
 
                     val doneNow = System.currentTimeMillis()
                     val finalPageCount = maxOf(result.pageCount, maxSavedPageNum, 1)
+                    val enhancedNote = buildString {
+                        append(result.note ?: "Extraction finished")
+                        if (watermarkCleanedCount > 0 && !contains("watermark", ignoreCase = true)) {
+                            append(" · $watermarkCleanedCount watermark page(s) cleaned")
+                        }
+                        if (failedOcrCount > 0 && !contains("could not be read", ignoreCase = true)) {
+                            append(" · $failedOcrCount page(s) failed OCR")
+                        }
+                    }
                     docDao.updateExtractionState(
                         id = doc.id,
                         status = finalStatus.name,
-                        note = result.note,
+                        note = enhancedNote,
                         pageCount = finalPageCount,
                         updatedAt = doneNow
                     )

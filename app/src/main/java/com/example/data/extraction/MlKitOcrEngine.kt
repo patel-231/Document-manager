@@ -8,6 +8,11 @@ import android.media.ExifInterface
 import android.os.ParcelFileDescriptor
 import com.example.domain.extraction.ExtractedPage
 import com.example.domain.extraction.OcrEngine
+import com.example.domain.extraction.OcrScript
+import com.example.domain.extraction.WatermarkAndQualityDetector
+import com.example.domain.model.PageExtractionMethod
+import com.example.domain.model.PageOcrStatus
+import com.example.domain.model.WatermarkStatus
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
@@ -28,12 +33,14 @@ import kotlin.math.abs
  * 100% offline, on-device OCR powered by bundled Google ML Kit Latin Text Recognition.
  * Requires zero network access, zero API keys, and zero external permissions.
  *
- * Upgraded reliability & handwriting quality:
- * - Multi-pass image OCR: compares upright raw photo vs. shadow-removed enhanced grayscale
- *   (and ruled-line-suppressed ink boost in Handwriting Mode) using real ML Kit confidence scoring.
- * - Baseline-aware line clustering keeps slanted/uneven notebook handwriting words in reading order.
- * - Low-confidence stray ruled-line/margin glyph filtering reduces gibberish tokens.
- * - Single-session PdfRenderer streaming for large scanned textbooks prevents native memory spikes.
+ * Upgraded capabilities:
+ * - Hybrid scanned-PDF streaming OCR: skips native-text pages via [targetPageNumbers],
+ *   keeps PdfRenderer open ONCE per document, renders & recycles one page at a time.
+ * - Low-contrast & rotated-scan recovery: automatically retries enhanced grayscale
+ *   and 90°/270° rotated passes when OCR confidence is low on scanned pages.
+ * - Multi-pass notebook handwriting OCR with shadow removal, ruled-line suppression,
+ *   and baseline-aware line clustering.
+ * - Immediate CamScanner watermark filtering + real per-page OCR confidence reporting.
  *
  * Never modifies original files and never writes recognized text to logs.
  */
@@ -41,6 +48,7 @@ class MlKitOcrEngine : OcrEngine {
 
     override val isAvailable: Boolean = true
     override val engineName: String = "On-device OCR"
+    override val supportedScripts: Set<OcrScript> = setOf(OcrScript.LATIN)
 
     private val recognizer by lazy {
         TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
@@ -80,7 +88,6 @@ class MlKitOcrEngine : OcrEngine {
         return@withContext try {
             val candidates = mutableListOf<OcrCandidate>()
 
-            // Pass 1: Upright original color image (best when lighting & print/ink contrast are already clean)
             onProgress(0.45f, "Scanning image text (pass 1)")
             runCatching {
                 val vision = processInputImage(InputImage.fromBitmap(upright, 0))
@@ -89,7 +96,6 @@ class MlKitOcrEngine : OcrEngine {
 
             coroutineContext.ensureActive()
 
-            // Pass 2: Illumination-normalized, shadow-removed enhanced grayscale (huge boost for notebook photos)
             onProgress(0.65f, "Enhancing shadows & ink contrast (pass 2)")
             val shadowRemoved = HandwritingImagePreprocessor.createEnhancedGrayscale(
                 source = upright,
@@ -106,7 +112,6 @@ class MlKitOcrEngine : OcrEngine {
 
             coroutineContext.ensureActive()
 
-            // Pass 3: Ruled-line suppression for notebook handwriting (always in handwriting mode, or if confidence is low)
             val bestSoFar = candidates.maxByOrNull { it.qualityScore }
             val runRuledLinePass = enhancedHandwriting || bestSoFar == null || bestSoFar.avgConfidence < 0.72f
             if (runRuledLinePass) {
@@ -129,12 +134,29 @@ class MlKitOcrEngine : OcrEngine {
             if (winner == null || winner.text.isBlank()) {
                 emptyList()
             } else {
+                val eval = WatermarkAndQualityDetector.evaluateNativePageText(winner.text)
+                val finalText = eval.cleanedRemainingText.ifBlank { winner.text }
+                val wmStatus = if (eval.strippedWatermarkLines.isNotEmpty()) {
+                    WatermarkStatus.CONFIRMED_REMOVED
+                } else {
+                    WatermarkStatus.NONE
+                }
+                val ocrStatus = if (winner.avgConfidence < LOW_CONFIDENCE_THRESHOLD) {
+                    PageOcrStatus.LOW_CONFIDENCE
+                } else {
+                    PageOcrStatus.COMPLETED
+                }
                 listOf(
                     ExtractedPage(
                         pageNumber = 1,
-                        text = winner.text,
+                        text = finalText,
                         widthPx = upright.width,
-                        heightPx = upright.height
+                        heightPx = upright.height,
+                        extractionMethod = PageExtractionMethod.OCR,
+                        ocrStatus = ocrStatus,
+                        ocrConfidence = winner.avgConfidence,
+                        watermarkStatus = wmStatus,
+                        detectedWatermarkText = eval.strippedWatermarkLines.joinToString(" · ").ifBlank { null }
                     )
                 )
             }
@@ -151,21 +173,23 @@ class MlKitOcrEngine : OcrEngine {
     }
 
     /**
-     * Opens PdfRenderer ONCE for the entire PDF and processes pages sequentially with
-     * low-memory bitmap sizes, immediate recycling, gentle pacing, and per-page OOM isolation.
+     * Opens PdfRenderer ONCE for the entire PDF and processes only [targetPageNumbers]
+     * (or all pages from [resumeFromPage]+1 when null). One bitmap in RAM at a time,
+     * recycled immediately, with automatic low-contrast & rotation fallback plus per-page error isolation.
      */
     override suspend fun recognizePdfPagesStreaming(
         file: File,
         resumeFromPage: Int,
         maxPages: Int,
         paceDelayMs: Long,
+        targetPageNumbers: Set<Int>?,
         onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
         onProgress: (Float, String) -> Unit
     ): Pair<Int, Int>? = withContext(Dispatchers.IO) {
         if (!file.exists()) return@withContext null
         var pfd: ParcelFileDescriptor? = null
         var renderer: PdfRenderer? = null
-        var recognizedCount = 0
+        var processedCount = 0
         var totalPdfPages = 0
 
         try {
@@ -176,41 +200,113 @@ class MlKitOcrEngine : OcrEngine {
 
             val pagesToProcess = totalPdfPages.coerceAtMost(maxPages)
             val startIndex = resumeFromPage.coerceAtLeast(0)
+            val targets = targetPageNumbers
+                ?.filter { it in (startIndex + 1)..pagesToProcess }
+                ?.sorted()
+                ?: ((startIndex + 1)..pagesToProcess).toList()
 
-            for (index in startIndex until pagesToProcess) {
+            val targetCount = targets.size.coerceAtLeast(1)
+
+            targets.forEachIndexed { pos, pageNum ->
                 coroutineContext.ensureActive()
-                val pageNum = index + 1
-                val progress = 0.15f + (0.80f * pageNum.toFloat() / pagesToProcess.coerceAtLeast(1))
-                onProgress(progress, "OCR page $pageNum of $pagesToProcess")
+                val index = pageNum - 1
+                val progress = 0.18f + (0.76f * (pos + 1).toFloat() / targetCount)
+                onProgress(progress, "OCR page $pageNum of $totalPdfPages")
 
                 var pageBitmap: Bitmap? = null
                 try {
                     pageBitmap = renderPdfPageSafe(renderer, index, PDF_OCR_RENDER_WIDTH_PX)
-                    if (pageBitmap != null) {
-                        val visionText = processInputImage(InputImage.fromBitmap(pageBitmap, 0))
-                        val candidate = scoreVisionText(visionText, passLabel = "pdf")
-                        val formatted = candidate?.text.orEmpty()
-                        if (formatted.isNotBlank()) {
-                            val ep = ExtractedPage(
+                    if (pageBitmap == null) {
+                        onPageRecognized(
+                            ExtractedPage(
                                 pageNumber = pageNum,
-                                text = formatted,
-                                widthPx = pageBitmap.width,
-                                heightPx = pageBitmap.height
+                                text = "",
+                                extractionMethod = PageExtractionMethod.OCR,
+                                ocrStatus = PageOcrStatus.FAILED,
+                                processingError = "Page $pageNum could not be rendered (low memory or corrupt page)."
+                            ),
+                            totalPdfPages
+                        )
+                    } else {
+                        val best = runAdaptiveScannedPageOcr(pageBitmap)
+                        if (best == null || best.text.isBlank()) {
+                            onPageRecognized(
+                                ExtractedPage(
+                                    pageNumber = pageNum,
+                                    text = "",
+                                    widthPx = pageBitmap.width,
+                                    heightPx = pageBitmap.height,
+                                    extractionMethod = PageExtractionMethod.OCR,
+                                    ocrStatus = PageOcrStatus.FAILED,
+                                    ocrConfidence = 0f,
+                                    processingError = "No readable text recognized on page $pageNum."
+                                ),
+                                totalPdfPages
                             )
-                            onPageRecognized(ep, totalPdfPages)
-                            recognizedCount++
+                        } else {
+                            // Strip known CamScanner/scanner footer lines immediately before indexing
+                            val eval = WatermarkAndQualityDetector.evaluateNativePageText(best.text)
+                            val cleanText = eval.cleanedRemainingText
+                            val wmStatus = if (eval.strippedWatermarkLines.isNotEmpty()) {
+                                WatermarkStatus.CONFIRMED_REMOVED
+                            } else {
+                                WatermarkStatus.NONE
+                            }
+                            val ocrStatus = when {
+                                cleanText.isBlank() -> PageOcrStatus.FAILED
+                                best.avgConfidence < LOW_CONFIDENCE_THRESHOLD -> PageOcrStatus.LOW_CONFIDENCE
+                                else -> PageOcrStatus.COMPLETED
+                            }
+                            val errorMsg = if (cleanText.isBlank()) {
+                                "Only watermark text was visible on page $pageNum."
+                            } else null
+
+                            onPageRecognized(
+                                ExtractedPage(
+                                    pageNumber = pageNum,
+                                    text = cleanText,
+                                    widthPx = pageBitmap.width,
+                                    heightPx = pageBitmap.height,
+                                    extractionMethod = PageExtractionMethod.OCR,
+                                    ocrStatus = ocrStatus,
+                                    ocrConfidence = best.avgConfidence,
+                                    watermarkStatus = wmStatus,
+                                    detectedWatermarkText = eval.strippedWatermarkLines.joinToString(" · ").ifBlank { null },
+                                    processingError = errorMsg
+                                ),
+                                totalPdfPages
+                            )
+                            if (cleanText.isNotBlank()) processedCount++
                         }
                     }
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (_: OutOfMemoryError) {
-                    // Recycle & recover memory, pause gently, and continue with the next page!
                     pageBitmap?.recycle()
                     pageBitmap = null
                     System.gc()
-                    delay(600L)
-                } catch (_: Throwable) {
-                    // Skip unreadable page without killing the entire textbook job
+                    onPageRecognized(
+                        ExtractedPage(
+                            pageNumber = pageNum,
+                            text = "",
+                            extractionMethod = PageExtractionMethod.OCR,
+                            ocrStatus = PageOcrStatus.FAILED,
+                            processingError = "Low memory on page $pageNum. Retry to process this page."
+                        ),
+                        totalPdfPages
+                    )
+                    delay(500L)
+                } catch (t: Throwable) {
+                    onPageRecognized(
+                        ExtractedPage(
+                            pageNumber = pageNum,
+                            text = "",
+                            extractionMethod = PageExtractionMethod.OCR,
+                            ocrStatus = PageOcrStatus.FAILED,
+                            processingError = "OCR error on page $pageNum (${t.javaClass.simpleName})."
+                        ),
+                        totalPdfPages
+                    )
                 } finally {
                     pageBitmap?.recycle()
                 }
@@ -219,18 +315,71 @@ class MlKitOcrEngine : OcrEngine {
                     delay(paceDelayMs)
                 }
             }
-            totalPdfPages to recognizedCount
+            totalPdfPages to processedCount
         } catch (ce: CancellationException) {
             throw ce
         } catch (_: OutOfMemoryError) {
             System.gc()
-            if (totalPdfPages > 0) totalPdfPages to recognizedCount else null
+            if (totalPdfPages > 0) totalPdfPages to processedCount else null
         } catch (_: Throwable) {
-            if (totalPdfPages > 0) totalPdfPages to recognizedCount else null
+            if (totalPdfPages > 0) totalPdfPages to processedCount else null
         } finally {
             runCatching { renderer?.close() }
             runCatching { pfd?.close() }
         }
+    }
+
+    /**
+     * Runs fast upright OCR first; if result is empty or low-confidence, retries with
+     * shadow/contrast enhancement, and if still very poor, checks 90° and 270° rotated scans.
+     */
+    private suspend fun runAdaptiveScannedPageOcr(pageBitmap: Bitmap): OcrCandidate? {
+        val candidates = mutableListOf<OcrCandidate>()
+
+        // Pass 1: Standard upright page image (fast & clean for clear scans)
+        runCatching {
+            val vision = processInputImage(InputImage.fromBitmap(pageBitmap, 0))
+            scoreVisionText(vision, passLabel = "pdf_std")?.let(candidates::add)
+        }
+
+        val first = candidates.firstOrNull()
+        val firstCleanWords = first?.text?.split(Regex("\\s+"))?.count { it.any(Char::isLetter) } ?: 0
+        if (first != null && first.avgConfidence >= 0.68f && firstCleanWords >= 10) {
+            return first
+        }
+
+        coroutineContext.ensureActive()
+
+        // Pass 2: Illumination-normalized contrast boost for faded/shadowed CamScanner pages
+        val enhanced = HandwritingImagePreprocessor.createEnhancedGrayscale(
+            source = pageBitmap,
+            suppressRuledLines = false
+        )
+        if (enhanced != null) {
+            try {
+                val vision = processInputImage(InputImage.fromBitmap(enhanced, 0))
+                scoreVisionText(vision, passLabel = "pdf_enhanced")?.let(candidates::add)
+            } finally {
+                enhanced.recycle()
+            }
+        }
+
+        val bestAfterEnhancement = candidates.maxByOrNull { it.qualityScore }
+        val enhancedWords = bestAfterEnhancement?.text?.split(Regex("\\s+"))?.count { it.any(Char::isLetter) } ?: 0
+        if (bestAfterEnhancement != null && bestAfterEnhancement.avgConfidence >= 0.55f && enhancedWords >= 8) {
+            return bestAfterEnhancement
+        }
+
+        // Pass 3: Check rotated scans (90° and 270°) when upright orientation looks unreadable
+        for (angle in listOf(90, 270)) {
+            coroutineContext.ensureActive()
+            runCatching {
+                val vision = processInputImage(InputImage.fromBitmap(pageBitmap, angle))
+                scoreVisionText(vision, passLabel = "pdf_rot_$angle")?.let(candidates::add)
+            }
+        }
+
+        return candidates.maxByOrNull { it.qualityScore }
     }
 
     private suspend fun recognizePdfPagesLegacy(
@@ -243,7 +392,8 @@ class MlKitOcrEngine : OcrEngine {
             resumeFromPage = 0,
             maxPages = MAX_OCR_PDF_PAGES_LEGACY,
             paceDelayMs = 180L,
-            onPageRecognized = { page, _ -> out.add(page) },
+            targetPageNumbers = null,
+            onPageRecognized = { page, _ -> if (page.text.isNotBlank()) out.add(page) },
             onProgress = onProgress
         )
         return out
@@ -261,14 +411,20 @@ class MlKitOcrEngine : OcrEngine {
                     if (index !in 0 until renderer.pageCount) return@withContext null
                     val pageBitmap = renderPdfPageSafe(renderer, index, PDF_OCR_RENDER_WIDTH_PX) ?: return@withContext null
                     try {
-                        val visionText = processInputImage(InputImage.fromBitmap(pageBitmap, 0))
-                        val formatted = scoreVisionText(visionText, passLabel = "pdf")?.text.orEmpty()
-                        if (formatted.isBlank()) null
+                        val best = runAdaptiveScannedPageOcr(pageBitmap) ?: return@withContext null
+                        val eval = WatermarkAndQualityDetector.evaluateNativePageText(best.text)
+                        val clean = eval.cleanedRemainingText
+                        if (clean.isBlank()) null
                         else ExtractedPage(
                             pageNumber = pageNumberOneBased,
-                            text = formatted,
+                            text = clean,
                             widthPx = pageBitmap.width,
-                            heightPx = pageBitmap.height
+                            heightPx = pageBitmap.height,
+                            extractionMethod = PageExtractionMethod.OCR,
+                            ocrStatus = if (best.avgConfidence < LOW_CONFIDENCE_THRESHOLD) PageOcrStatus.LOW_CONFIDENCE else PageOcrStatus.COMPLETED,
+                            ocrConfidence = best.avgConfidence,
+                            watermarkStatus = if (eval.strippedWatermarkLines.isNotEmpty()) WatermarkStatus.CONFIRMED_REMOVED else WatermarkStatus.NONE,
+                            detectedWatermarkText = eval.strippedWatermarkLines.joinToString(" · ").ifBlank { null }
                         )
                     } finally {
                         pageBitmap.recycle()
@@ -286,7 +442,6 @@ class MlKitOcrEngine : OcrEngine {
                 val scale = (maxTargetWidth.toFloat() / pageW).coerceAtMost(2.5f)
                 var targetW = (pageW * scale).toInt().coerceIn(200, maxTargetWidth)
                 var targetH = (pageH * scale).toInt().coerceIn(200, MAX_PDF_RENDER_HEIGHT_PX)
-                // Bound total bitmap bytes strictly (~8 MB max)
                 val maxPixels = MAX_PDF_BITMAP_PIXELS
                 if (targetW.toLong() * targetH.toLong() > maxPixels) {
                     val shrink = kotlin.math.sqrt(maxPixels.toDouble() / (targetW.toDouble() * targetH.toDouble()))
@@ -315,11 +470,6 @@ class MlKitOcrEngine : OcrEngine {
                 }
         }
 
-    /**
-     * Converts ML Kit vision blocks into cleanly ordered lines using vertical baseline clustering
-     * so slightly tilted notebook handwriting stays in proper left-to-right reading order,
-     * and scores the pass by real confidence + linguistic cleanliness.
-     */
     private fun scoreVisionText(visionText: Text, passLabel: String): OcrCandidate? {
         val rawLines = visionText.textBlocks.flatMap { it.lines }
         if (rawLines.isEmpty()) {
@@ -333,7 +483,6 @@ class MlKitOcrEngine : OcrEngine {
                 val txt = el.text.trim()
                 if (txt.isEmpty()) return@mapNotNull null
                 val conf = el.confidence ?: 0.65f
-                // Drop stray low-confidence punctuation/ruled-line noise tokens
                 if (txt.length == 1 && !txt[0].isLetterOrDigit() && conf < 0.45f) {
                     null
                 } else {
@@ -421,17 +570,14 @@ class MlKitOcrEngine : OcrEngine {
     )
 
     companion object {
+        const val LOW_CONFIDENCE_THRESHOLD = 0.55f
         private const val MAX_IMAGE_DIMENSION_PX = 2400
         private const val MAX_HANDWRITING_IMAGE_PX = 2800
-        private const val PDF_OCR_RENDER_WIDTH_PX = 1280
-        private const val MAX_PDF_RENDER_HEIGHT_PX = 2000
-        private const val MAX_PDF_BITMAP_PIXELS = 2_100_000L // ~8.4 MB max ARGB_8888
+        private const val PDF_OCR_RENDER_WIDTH_PX = 1400
+        private const val MAX_PDF_RENDER_HEIGHT_PX = 2100
+        private const val MAX_PDF_BITMAP_PIXELS = 2_250_000L // ~9 MB max ARGB_8888
         private const val MAX_OCR_PDF_PAGES_LEGACY = 25
 
-        /**
-         * Groups text lines whose vertical centers fall within 0.55 * medianLineHeight
-         * so slightly slanted notebook handwriting stays in natural left-to-right order.
-         */
         internal fun clusterLinesByBaseline(entries: List<LineEntry>): String {
             if (entries.isEmpty()) return ""
             val heights = entries.map { it.height }.sorted()
@@ -457,10 +603,6 @@ class MlKitOcrEngine : OcrEngine {
             }.trim()
         }
 
-        /**
-         * Scores OCR candidate quality using real confidence, alphanumeric ratio,
-         * average word plausibility, and stray symbol penalty.
-         */
         internal fun computeTextQualityScore(text: String, avgConfidence: Float): Float {
             if (text.isBlank()) return 0f
             val compact = text.filter { !it.isWhitespace() }

@@ -95,6 +95,28 @@ data class Document(
     val documentType: DocumentType = DocumentType.fromMime(mimeType)
 )
 
+enum class PageExtractionMethod(val label: String) {
+    NATIVE_PDF("Native"),
+    OCR("OCR"),
+    HYBRID("Hybrid"),
+    MANUAL("Manual"),
+    OFFICE_XML("Office")
+}
+
+enum class PageOcrStatus(val label: String) {
+    PENDING("Pending"),
+    COMPLETED("Completed"),
+    LOW_CONFIDENCE("Low confidence"),
+    FAILED("Failed"),
+    SKIPPED("Native text")
+}
+
+enum class WatermarkStatus(val label: String) {
+    NONE("None"),
+    POSSIBLE("Possible watermark"),
+    CONFIRMED_REMOVED("Watermark removed")
+}
+
 data class DocumentPage(
     val id: Long = 0,
     val documentId: String,
@@ -102,7 +124,13 @@ data class DocumentPage(
     val extractedText: String,
     val isManualEntry: Boolean = false,
     val widthPx: Int? = null,
-    val heightPx: Int? = null
+    val heightPx: Int? = null,
+    val extractionMethod: PageExtractionMethod = PageExtractionMethod.NATIVE_PDF,
+    val ocrStatus: PageOcrStatus = PageOcrStatus.COMPLETED,
+    val ocrConfidence: Float? = null,
+    val watermarkStatus: WatermarkStatus = WatermarkStatus.NONE,
+    val detectedWatermarkText: String? = null,
+    val processingError: String? = null
 )
 
 data class DocumentMetadata(

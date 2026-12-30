@@ -73,7 +73,13 @@ data class DocumentPageEntity(
     @ColumnInfo(name = "extracted_text") val extractedText: String,
     @ColumnInfo(name = "is_manual_entry") val isManualEntry: Boolean = false,
     @ColumnInfo(name = "width_px") val widthPx: Int? = null,
-    @ColumnInfo(name = "height_px") val heightPx: Int? = null
+    @ColumnInfo(name = "height_px") val heightPx: Int? = null,
+    @ColumnInfo(name = "extraction_method") val extractionMethod: String = "NATIVE_PDF",
+    @ColumnInfo(name = "ocr_status") val ocrStatus: String = "COMPLETED",
+    @ColumnInfo(name = "ocr_confidence") val ocrConfidence: Float? = null,
+    @ColumnInfo(name = "watermark_status") val watermarkStatus: String = "NONE",
+    @ColumnInfo(name = "detected_watermark_text") val detectedWatermarkText: String? = null,
+    @ColumnInfo(name = "processing_error") val processingError: String? = null
 )
 
 /**

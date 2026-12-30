@@ -83,6 +83,9 @@ import coil.compose.AsyncImage
 import com.example.domain.model.Category
 import com.example.domain.model.DocumentDetail
 import com.example.domain.model.DocumentType
+import com.example.domain.model.PageExtractionMethod
+import com.example.domain.model.PageOcrStatus
+import com.example.domain.model.WatermarkStatus
 import com.example.ui.components.ExtractionStatusBadge
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.util.formatFileSize
@@ -711,6 +714,43 @@ private fun ExtractedTextTab(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        if (detail.pages.isNotEmpty()) {
+                            val nativeCount = detail.pages.count { it.extractionMethod == PageExtractionMethod.NATIVE_PDF }
+                            val ocrCount = detail.pages.count { it.extractionMethod == PageExtractionMethod.OCR || it.extractionMethod == PageExtractionMethod.HYBRID }
+                            val watermarkCount = detail.pages.count { it.watermarkStatus == WatermarkStatus.CONFIRMED_REMOVED }
+                            val lowConfCount = detail.pages.count { it.ocrStatus == PageOcrStatus.LOW_CONFIDENCE }
+                            val failedPages = detail.pages.filter { it.ocrStatus == PageOcrStatus.FAILED }.map { it.pageNumber }
+
+                            if (nativeCount > 0 || ocrCount > 0 || watermarkCount > 0 || lowConfCount > 0 || failedPages.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(10.dp))
+                                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (nativeCount > 0) {
+                                        item { PageStatChip("Native: $nativeCount") }
+                                    }
+                                    if (ocrCount > 0) {
+                                        item { PageStatChip("OCR: $ocrCount") }
+                                    }
+                                    if (watermarkCount > 0) {
+                                        item { PageStatChip("Watermarks cleaned: $watermarkCount") }
+                                    }
+                                    if (lowConfCount > 0) {
+                                        item { PageStatChip("Low conf: $lowConfCount", isWarning = true) }
+                                    }
+                                    if (failedPages.isNotEmpty()) {
+                                        item { PageStatChip("Failed: ${failedPages.size}", isError = true) }
+                                    }
+                                }
+                            }
+                            if (failedPages.isNotEmpty()) {
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = "Pages needing review/manual text: ${failedPages.take(12).joinToString(", ")}" +
+                                        if (failedPages.size > 12) "…" else "",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
                         if (detail.document.documentType == DocumentType.IMAGE) {
                             Spacer(modifier = Modifier.height(10.dp))
                             FilledTonalButton(
@@ -782,7 +822,14 @@ private fun ExtractedTextTab(
                     Surface(
                         shape = MaterialTheme.shapes.medium,
                         color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                        border = BorderStroke(
+                            1.dp,
+                            when {
+                                page.ocrStatus == PageOcrStatus.FAILED -> MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+                                page.ocrStatus == PageOcrStatus.LOW_CONFIDENCE -> MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f)
+                                else -> MaterialTheme.colorScheme.outlineVariant
+                            }
+                        )
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(
@@ -792,7 +839,8 @@ private fun ExtractedTextTab(
                             ) {
                                 Row(
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    modifier = Modifier.weight(1f)
                                 ) {
                                     Surface(
                                         shape = CircleShape,
@@ -805,12 +853,20 @@ private fun ExtractedTextTab(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                         )
                                     }
-                                    if (page.isManualEntry) {
-                                        Text(
-                                            text = "Manual",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            color = MaterialTheme.colorScheme.secondary
-                                        )
+                                    PageStatChip(
+                                        label = if (page.isManualEntry) "Manual" else page.extractionMethod.label
+                                    )
+                                    page.ocrConfidence?.let { conf ->
+                                        val pct = (conf * 100).toInt().coerceIn(0, 100)
+                                        if (page.extractionMethod == PageExtractionMethod.OCR || page.extractionMethod == PageExtractionMethod.HYBRID) {
+                                            PageStatChip(
+                                                label = if (page.ocrStatus == PageOcrStatus.LOW_CONFIDENCE) "Low · $pct%" else "$pct%",
+                                                isWarning = page.ocrStatus == PageOcrStatus.LOW_CONFIDENCE
+                                            )
+                                        }
+                                    }
+                                    if (page.ocrStatus == PageOcrStatus.FAILED) {
+                                        PageStatChip(label = "OCR failed", isError = true)
                                     }
                                 }
                                 IconButton(
@@ -823,13 +879,47 @@ private fun ExtractedTextTab(
                                     )
                                 }
                             }
-                            Spacer(modifier = Modifier.height(8.dp))
-                            SelectionContainer {
+                            if (page.watermarkStatus != WatermarkStatus.NONE) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                val wmLabel = if (page.watermarkStatus == WatermarkStatus.CONFIRMED_REMOVED) {
+                                    "Watermark excluded from search"
+                                } else {
+                                    "Possible repeated watermark (kept for review)"
+                                }
+                                val wmDetail = page.detectedWatermarkText?.let { ": \"$it\"" }.orEmpty()
                                 Text(
-                                    text = page.extractedText,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurface
+                                    text = "$wmLabel$wmDetail",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = if (page.watermarkStatus == WatermarkStatus.CONFIRMED_REMOVED) {
+                                        MaterialTheme.colorScheme.tertiary
+                                    } else {
+                                        MaterialTheme.colorScheme.secondary
+                                    },
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
+                            }
+                            if (!page.processingError.isNullOrBlank()) {
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = page.processingError,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                            Spacer(modifier = Modifier.height(8.dp))
+                            if (page.extractedText.isNotBlank()) {
+                                SelectionContainer {
+                                    Text(
+                                        text = page.extractedText,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            } else {
+                                TextButton(onClick = { onEditPage(page.pageNumber, "") }) {
+                                    Text("Add manual text for page ${page.pageNumber}")
+                                }
                             }
                         }
                     }
@@ -1091,3 +1181,33 @@ private fun ManualTextDialog(
         }
     )
 }
+
+@Composable
+private fun PageStatChip(
+    label: String,
+    isWarning: Boolean = false,
+    isError: Boolean = false
+) {
+    val bg = when {
+        isError -> MaterialTheme.colorScheme.errorContainer
+        isWarning -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHigh
+    }
+    val fg = when {
+        isError -> MaterialTheme.colorScheme.onErrorContainer
+        isWarning -> MaterialTheme.colorScheme.onSecondaryContainer
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        shape = CircleShape,
+        color = bg
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = fg,
+            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+        )
+    }
+}
+

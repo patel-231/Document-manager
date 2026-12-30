@@ -56,7 +56,16 @@ fun DocumentPageEntity.toDomain(): DocumentPage = DocumentPage(
     extractedText = extractedText,
     isManualEntry = isManualEntry,
     widthPx = widthPx,
-    heightPx = heightPx
+    heightPx = heightPx,
+    extractionMethod = runCatching { com.example.domain.model.PageExtractionMethod.valueOf(extractionMethod) }
+        .getOrDefault(if (isManualEntry) com.example.domain.model.PageExtractionMethod.MANUAL else com.example.domain.model.PageExtractionMethod.NATIVE_PDF),
+    ocrStatus = runCatching { com.example.domain.model.PageOcrStatus.valueOf(ocrStatus) }
+        .getOrDefault(com.example.domain.model.PageOcrStatus.COMPLETED),
+    ocrConfidence = ocrConfidence,
+    watermarkStatus = runCatching { com.example.domain.model.WatermarkStatus.valueOf(watermarkStatus) }
+        .getOrDefault(com.example.domain.model.WatermarkStatus.NONE),
+    detectedWatermarkText = detectedWatermarkText,
+    processingError = processingError
 )
 
 fun DocumentMetadataEntity.toDomain(): DocumentMetadata = DocumentMetadata(

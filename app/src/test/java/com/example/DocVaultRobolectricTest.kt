@@ -667,6 +667,7 @@ class DocVaultRobolectricTest {
                 resumeFromPage: Int,
                 maxPages: Int,
                 paceDelayMs: Long,
+                targetPageNumbers: Set<Int>?,
                 onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
                 onProgress: (Float, String) -> Unit
             ): Pair<Int, Int> {
@@ -688,6 +689,281 @@ class DocVaultRobolectricTest {
         assertEquals(ExtractionStatus.COMPLETED, result.status)
         assertEquals(1, checkpoints.size)
         scannedPdf.delete()
+    }
+
+    @Test
+    fun roomMigration2To3_addsOcrAndWatermarkColumnsPreservingData() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(context.cacheDir, "migration_v2_v3_test.db").apply { delete() }
+        val sqlite = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            sqlite.execSQL(
+                """
+                CREATE TABLE document_pages (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                    document_id TEXT NOT NULL,
+                    page_number INTEGER NOT NULL,
+                    extracted_text TEXT NOT NULL,
+                    is_manual_entry INTEGER NOT NULL,
+                    width_px INTEGER,
+                    height_px INTEGER
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL(
+                "INSERT INTO document_pages VALUES (1, 'd1', 1, 'Existing native text', 0, NULL, NULL)"
+            )
+            sqlite.execSQL(
+                "INSERT INTO document_pages VALUES (2, 'd1', 2, 'Manual transcript', 1, NULL, NULL)"
+            )
+            val supportDb = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+                .create(
+                    androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                        .name(dbFile.absolutePath)
+                        .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(3) {
+                            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                            override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                        })
+                        .build()
+                ).writableDatabase
+            DocVaultDatabase.MIGRATION_2_3.migrate(supportDb)
+
+            supportDb.query(
+                "SELECT page_number, extraction_method, ocr_status, watermark_status FROM document_pages ORDER BY page_number ASC"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("NATIVE_PDF", c.getString(1))
+                assertEquals("COMPLETED", c.getString(2))
+                assertEquals("NONE", c.getString(3))
+                assertTrue(c.moveToNext())
+                assertEquals("MANUAL", c.getString(1))
+            }
+            supportDb.close()
+        } finally {
+            sqlite.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun watermarkDetector_identifiesCamScannerOnlyAndProtectsHeadings() {
+        val wmOnly = com.example.domain.extraction.WatermarkAndQualityDetector
+            .evaluateNativePageText("Scanned by CamScanner\nPage 1 of 72")
+        assertEquals(
+            com.example.domain.extraction.WatermarkAndQualityDetector.NativeTextVerdict.WATERMARK_ONLY,
+            wmOnly.verdict
+        )
+        assertTrue(wmOnly.strippedWatermarkLines.any { it.contains("CamScanner", ignoreCase = true) })
+
+        val realNative = com.example.domain.extraction.WatermarkAndQualityDetector
+            .evaluateNativePageText(
+                "Thermodynamics studies heat, work, and internal energy transformations across physical systems in equilibrium and non-equilibrium states under classical and statistical frameworks.\nScanned by CamScanner"
+            )
+        assertEquals(
+            com.example.domain.extraction.WatermarkAndQualityDetector.NativeTextVerdict.SUFFICIENT_NATIVE,
+            realNative.verdict
+        )
+        assertFalse(realNative.cleanedRemainingText.contains("CamScanner", ignoreCase = true))
+
+        // Cross-page detection: remove repeated CamScanner + custom footer (>=60%) but KEEP Chapter headings!
+        val edges = (1..10).map { p ->
+            com.example.domain.extraction.WatermarkAndQualityDetector.extractEdgeLines(
+                pageNumber = p,
+                pageText = "Chapter 3 Laws of Motion\nBody paragraph content on page $p explaining inertia.\nScanned by CamScaner\nMyScan Free App"
+            )
+        }
+        val verdict = com.example.domain.extraction.WatermarkAndQualityDetector.detectRepeatedWatermarks(edges)
+        val cleaned = com.example.domain.extraction.WatermarkAndQualityDetector.cleanPageWatermarks(
+            "Chapter 3 Laws of Motion\nBody paragraph content.\nScanned by CamScaner\nMyScan Free App",
+            verdict
+        )
+        assertEquals(com.example.domain.model.WatermarkStatus.CONFIRMED_REMOVED, cleaned.status)
+        assertTrue("Chapter heading must be preserved", cleaned.cleanedText.contains("Chapter 3 Laws of Motion"))
+        assertFalse("Known watermark must be removed", cleaned.cleanedText.contains("CamScaner"))
+        assertFalse("Repeated short footer must be removed", cleaned.cleanedText.contains("MyScan Free App"))
+    }
+
+    @Test
+    fun watermarkDetector_marksUncertainRepeatedFooterAsPossibleWithoutDeleting() {
+        // Appears on 4 of 10 pages (40%) -> POSSIBLE, kept searchable for user review!
+        val edges = (1..10).map { p ->
+            val footer = if (p <= 4) "Department Draft Copy" else "Unique note $p"
+            com.example.domain.extraction.WatermarkAndQualityDetector.extractEdgeLines(
+                pageNumber = p,
+                pageText = "Content on page $p\nMore text here.\n$footer"
+            )
+        }
+        val verdict = com.example.domain.extraction.WatermarkAndQualityDetector.detectRepeatedWatermarks(edges)
+        val cleaned = com.example.domain.extraction.WatermarkAndQualityDetector.cleanPageWatermarks(
+            "Content on page 1\nMore text here.\nDepartment Draft Copy",
+            verdict
+        )
+        assertEquals(com.example.domain.model.WatermarkStatus.POSSIBLE, cleaned.status)
+        assertTrue("Uncertain footer must remain searchable", cleaned.cleanedText.contains("Department Draft Copy"))
+    }
+
+    @Test
+    fun watermarkDetector_mergesAndDeduplicatesNativeAndOcrText() {
+        val merged = com.example.domain.extraction.WatermarkAndQualityDetector.mergeAndDeduplicate(
+            nativeCleanText = "Figure 2.1 Force Diagram\nScanned by CamScanner",
+            ocrCleanText = "Figure 2.1 Force Diagram\nEvery object remains at rest unless acted upon."
+        )
+        assertFalse(merged.contains("CamScanner"))
+        val count = Regex("Force Diagram").findAll(merged).count()
+        assertEquals(1, count)
+        assertTrue(merged.contains("Every object remains at rest"))
+    }
+
+    @Test
+    fun hybridExtractor_runsOcrOnAll70CamScannerPagesAndExcludesWatermark() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pdfFile = File(context.cacheDir, "camscanner_70.pdf")
+        val out = ByteArrayOutputStream()
+        fun w(s: String) = out.write(s.toByteArray(Charsets.ISO_8859_1))
+        w("%PDF-1.4\n")
+        w("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        val kidRefs = (1..70).joinToString(" ") { "${it * 2 + 1} 0 R" }
+        w("2 0 obj\n<< /Type /Pages /Kids [$kidRefs] /Count 70 >>\nendobj\n")
+        val wmStream = deflate("BT /F1 10 Tf 72 20 Td (Scanned by CamScanner) Tj ET".toByteArray(Charsets.ISO_8859_1))
+        for (p in 1..70) {
+            val pageId = p * 2 + 1
+            val contentId = p * 2 + 2
+            w("$pageId 0 obj\n<< /Type /Page /Parent 2 0 R /Contents $contentId 0 R >>\nendobj\n")
+            w("$contentId 0 obj\n<< /Filter /FlateDecode /Length ${wmStream.size} >>\nstream\n")
+            out.write(wmStream)
+            w("\nendstream\nendobj\n")
+        }
+        w("%%EOF\n")
+        pdfFile.writeBytes(out.toByteArray())
+
+        var ocrTargetCount = 0
+        val fakeOcr = object : com.example.domain.extraction.OcrEngine {
+            override val isAvailable: Boolean = true
+            override val engineName: String = "Test OCR"
+            override suspend fun recognizeText(file: File, mimeType: String, onProgress: (Float, String) -> Unit): List<ExtractedPage> = emptyList()
+            override suspend fun recognizePdfPagesStreaming(
+                file: File,
+                resumeFromPage: Int,
+                maxPages: Int,
+                paceDelayMs: Long,
+                targetPageNumbers: Set<Int>?,
+                onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
+                onProgress: (Float, String) -> Unit
+            ): Pair<Int, Int> {
+                val targets = targetPageNumbers ?: (1..70).toSet()
+                ocrTargetCount = targets.size
+                for (p in targets.sorted()) {
+                    if (p == 42) {
+                        // Simulate one corrupt/failed page — remaining 69 pages must still succeed!
+                        onPageRecognized(
+                            ExtractedPage(
+                                pageNumber = p,
+                                text = "",
+                                extractionMethod = com.example.domain.model.PageExtractionMethod.OCR,
+                                ocrStatus = com.example.domain.model.PageOcrStatus.FAILED,
+                                processingError = "Corrupt scan on page 42"
+                            ),
+                            70
+                        )
+                    } else {
+                        onPageRecognized(
+                            ExtractedPage(
+                                pageNumber = p,
+                                text = "Actual textbook text from scanned page $p about biology.",
+                                extractionMethod = com.example.domain.model.PageExtractionMethod.OCR,
+                                ocrStatus = com.example.domain.model.PageOcrStatus.COMPLETED,
+                                ocrConfidence = 0.89f
+                            ),
+                            70
+                        )
+                    }
+                }
+                return 70 to 69
+            }
+        }
+
+        val extractor = com.example.data.extraction.LocalDocumentTextExtractor(ocrEngine = fakeOcr)
+        val saved = mutableListOf<ExtractedPage>()
+        val res = extractor.extract(
+            file = pdfFile,
+            mimeType = "application/pdf",
+            onPageCheckpoint = { page, _ -> saved.add(page) },
+            onProgress = { _, _ -> }
+        )
+        assertEquals(70, ocrTargetCount)
+        assertEquals(ExtractionStatus.COMPLETED, res.status)
+        assertEquals(69, res.ocrPagesCount)
+        assertEquals(1, res.failedPagesCount)
+        assertEquals(70, saved.size)
+        val page1 = saved.first { it.pageNumber == 1 }
+        assertTrue(page1.text.contains("Actual textbook text from scanned page 1"))
+        assertFalse(page1.text.contains("CamScanner"))
+        assertEquals(com.example.domain.model.WatermarkStatus.CONFIRMED_REMOVED, page1.watermarkStatus)
+        val page42 = saved.first { it.pageNumber == 42 }
+        assertEquals(com.example.domain.model.PageOcrStatus.FAILED, page42.ocrStatus)
+        pdfFile.delete()
+    }
+
+    @Test
+    fun hybridExtractor_mixedPdfSkipsOcrOnNativePageAndRunsOcrOnScannedPage() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val pdfFile = File(context.cacheDir, "mixed_2page.pdf")
+        val nativeLong = "BT /F1 12 Tf 72 720 Td (This digital page contains plenty of selectable native text discussing mathematics, algebra, geometry, calculus, and linear equations across multiple clean paragraphs for indexing.) Tj ET"
+        val p1 = deflate(nativeLong.toByteArray(Charsets.ISO_8859_1))
+        val p2 = deflate("BT /F1 10 Tf 72 20 Td (Scanned by CamScanner) Tj ET".toByteArray(Charsets.ISO_8859_1))
+        val out = ByteArrayOutputStream()
+        fun w(s: String) = out.write(s.toByteArray(Charsets.ISO_8859_1))
+        w("%PDF-1.4\n1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+        w("2 0 obj\n<< /Type /Pages /Kids [3 0 R 5 0 R] /Count 2 >>\nendobj\n")
+        w("3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>\nendobj\n")
+        w("4 0 obj\n<< /Filter /FlateDecode /Length ${p1.size} >>\nstream\n"); out.write(p1); w("\nendstream\nendobj\n")
+        w("5 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n")
+        w("6 0 obj\n<< /Filter /FlateDecode /Length ${p2.size} >>\nstream\n"); out.write(p2); w("\nendstream\nendobj\n%%EOF\n")
+        pdfFile.writeBytes(out.toByteArray())
+
+        var requestedOcrPages: Set<Int>? = null
+        val fakeOcr = object : com.example.domain.extraction.OcrEngine {
+            override val isAvailable: Boolean = true
+            override val engineName: String = "Test OCR"
+            override suspend fun recognizeText(file: File, mimeType: String, onProgress: (Float, String) -> Unit): List<ExtractedPage> = emptyList()
+            override suspend fun recognizePdfPagesStreaming(
+                file: File,
+                resumeFromPage: Int,
+                maxPages: Int,
+                paceDelayMs: Long,
+                targetPageNumbers: Set<Int>?,
+                onPageRecognized: suspend (page: ExtractedPage, totalPages: Int) -> Unit,
+                onProgress: (Float, String) -> Unit
+            ): Pair<Int, Int> {
+                requestedOcrPages = targetPageNumbers
+                onPageRecognized(
+                    ExtractedPage(
+                        pageNumber = 2,
+                        text = "OCR recovered scanned worksheet on page two.",
+                        extractionMethod = com.example.domain.model.PageExtractionMethod.OCR,
+                        ocrStatus = com.example.domain.model.PageOcrStatus.COMPLETED,
+                        ocrConfidence = 0.91f
+                    ),
+                    2
+                )
+                return 2 to 1
+            }
+        }
+
+        val extractor = com.example.data.extraction.LocalDocumentTextExtractor(ocrEngine = fakeOcr)
+        val saved = mutableListOf<ExtractedPage>()
+        val res = extractor.extract(
+            file = pdfFile,
+            mimeType = "application/pdf",
+            onPageCheckpoint = { p, _ -> saved.add(p) },
+            onProgress = { _, _ -> }
+        )
+        assertEquals(setOf(2), requestedOcrPages)
+        assertEquals(1, res.nativePagesCount)
+        assertEquals(1, res.ocrPagesCount)
+        assertEquals(com.example.domain.model.PageExtractionMethod.NATIVE_PDF, saved.first { it.pageNumber == 1 }.extractionMethod)
+        assertEquals(com.example.domain.model.PageExtractionMethod.OCR, saved.first { it.pageNumber == 2 }.extractionMethod)
+        pdfFile.delete()
     }
 
     private fun deflate(input: ByteArray): ByteArray {

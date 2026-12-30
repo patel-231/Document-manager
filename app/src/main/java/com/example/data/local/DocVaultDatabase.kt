@@ -32,7 +32,7 @@ import androidx.room.migration.Migration
         DocumentMetadataEntity::class,
         ProcessingJobEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DocVaultDatabase : RoomDatabase() {
@@ -62,6 +62,18 @@ abstract class DocVaultDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN extraction_method TEXT NOT NULL DEFAULT 'NATIVE_PDF'")
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN ocr_status TEXT NOT NULL DEFAULT 'COMPLETED'")
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN ocr_confidence REAL")
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN watermark_status TEXT NOT NULL DEFAULT 'NONE'")
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN detected_watermark_text TEXT")
+                db.execSQL("ALTER TABLE document_pages ADD COLUMN processing_error TEXT")
+                db.execSQL("UPDATE document_pages SET extraction_method = 'MANUAL' WHERE is_manual_entry = 1")
+            }
+        }
+
         val SYSTEM_CATEGORIES = listOf(
             CategoryEntity(id = "cat_general", name = "General", colorKey = "slate", isSystem = true),
             CategoryEntity(id = "cat_invoice", name = "Invoice", colorKey = "teal", isSystem = true),
@@ -80,7 +92,7 @@ abstract class DocVaultDatabase : RoomDatabase() {
                 DocVaultDatabase::class.java,
                 DATABASE_NAME
             )
-                .addMigrations(MIGRATION_1_2)
+                .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

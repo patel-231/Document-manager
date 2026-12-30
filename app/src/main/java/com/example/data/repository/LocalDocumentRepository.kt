@@ -226,7 +226,13 @@ class LocalDocumentRepository(
                 extractedText = text.trim(),
                 isManualEntry = true,
                 widthPx = existing?.widthPx,
-                heightPx = existing?.heightPx
+                heightPx = existing?.heightPx,
+                extractionMethod = com.example.domain.model.PageExtractionMethod.MANUAL.name,
+                ocrStatus = com.example.domain.model.PageOcrStatus.COMPLETED.name,
+                ocrConfidence = existing?.ocrConfidence,
+                watermarkStatus = existing?.watermarkStatus ?: com.example.domain.model.WatermarkStatus.NONE.name,
+                detectedWatermarkText = existing?.detectedWatermarkText,
+                processingError = null
             )
             pageDao.insert(entity)
 

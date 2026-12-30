@@ -201,6 +201,15 @@ interface DocumentPageDao {
     @Query("SELECT MAX(page_number) FROM document_pages WHERE document_id = :documentId")
     suspend fun getMaxPageNumber(documentId: String): Int?
 
+    @Query("SELECT page_number FROM document_pages WHERE document_id = :documentId ORDER BY page_number ASC")
+    suspend fun getPageNumbersForDocument(documentId: String): List<Int>
+
+    @Query("SELECT COUNT(*) FROM document_pages WHERE document_id = :documentId AND watermark_status = 'CONFIRMED_REMOVED'")
+    suspend fun countWatermarkCleanedForDocument(documentId: String): Int
+
+    @Query("SELECT COUNT(*) FROM document_pages WHERE document_id = :documentId AND ocr_status = 'FAILED'")
+    suspend fun countFailedOcrPagesForDocument(documentId: String): Int
+
     @Query("SELECT COUNT(*) FROM document_pages WHERE LENGTH(TRIM(extracted_text)) > 0")
     fun observeIndexedPageCount(): Flow<Int>
 
