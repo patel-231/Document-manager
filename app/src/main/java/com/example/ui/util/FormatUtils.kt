@@ -81,5 +81,7 @@ private fun inferMimeFromName(name: String): String = when (name.substringAfterL
     "webp" -> "image/webp"
     "heic" -> "image/heic"
     "gif" -> "image/gif"
+    "docx" -> "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+    "xlsx" -> "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     else -> "application/octet-stream"
 }

@@ -6,6 +6,7 @@ import com.example.domain.model.DocumentDetail
 import com.example.domain.model.ImportRequest
 import com.example.domain.model.IntegrityReport
 import com.example.domain.model.ProcessingJob
+import com.example.domain.model.ProcessingQueueSummary
 import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResultItem
 import com.example.domain.model.StorageStats
@@ -21,6 +22,7 @@ interface DocumentRepository {
     val categories: Flow<List<Category>>
     val storageStats: Flow<StorageStats>
     val processingJobs: Flow<List<ProcessingJob>>
+    val queueSummary: Flow<ProcessingQueueSummary>
 
     fun observeDocumentDetail(documentId: String): Flow<DocumentDetail?>
     fun observeDocumentsByCategory(categoryId: String?): Flow<List<Document>>

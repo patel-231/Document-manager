@@ -246,17 +246,116 @@ interface DocumentMetadataDao {
 
 @Dao
 interface ProcessingJobDao {
-    @Query("SELECT * FROM processing_jobs ORDER BY updated_at DESC LIMIT 50")
+    @Query("SELECT * FROM processing_jobs ORDER BY updated_at DESC LIMIT 200")
     fun observeAll(): Flow<List<ProcessingJobEntity>>
 
     @Query("SELECT * FROM processing_jobs WHERE document_id = :documentId ORDER BY updated_at DESC LIMIT 1")
     fun observeLatestForDocument(documentId: String): Flow<ProcessingJobEntity?>
 
-    @Query("SELECT COUNT(*) FROM processing_jobs WHERE status IN ('QUEUED', 'RUNNING')")
+    @Query("SELECT COUNT(*) FROM processing_jobs WHERE status IN ('WAITING', 'PREPARING', 'EXTRACTING', 'QUEUED', 'RUNNING')")
     fun observePendingCount(): Flow<Int>
 
-    @Query("SELECT * FROM processing_jobs WHERE status = 'FAILED'")
+    @Query("SELECT * FROM processing_jobs WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): ProcessingJobEntity?
+
+    @Query(
+        """
+        SELECT * FROM processing_jobs
+        WHERE document_id = :documentId
+          AND status IN ('WAITING', 'PREPARING', 'EXTRACTING', 'QUEUED', 'RUNNING')
+        ORDER BY created_at DESC
+        LIMIT 1
+        """
+    )
+    suspend fun getActiveJobForDocument(documentId: String): ProcessingJobEntity?
+
+    @Query(
+        """
+        SELECT * FROM processing_jobs
+        WHERE status IN ('WAITING', 'QUEUED')
+        ORDER BY created_at ASC
+        LIMIT 1
+        """
+    )
+    suspend fun getNextWaitingJob(): ProcessingJobEntity?
+
+    @Query("SELECT * FROM processing_jobs WHERE status IN ('WAITING', 'PREPARING', 'EXTRACTING', 'QUEUED', 'RUNNING') ORDER BY created_at ASC")
+    suspend fun getAllPendingJobs(): List<ProcessingJobEntity>
+
+    @Query("SELECT * FROM processing_jobs WHERE batch_id = :batchId")
+    suspend fun getJobsForBatch(batchId: String): List<ProcessingJobEntity>
+
+    @Query("SELECT * FROM processing_jobs WHERE status = 'FAILED' ORDER BY created_at ASC")
     suspend fun getFailedJobs(): List<ProcessingJobEntity>
+
+    @Query(
+        """
+        UPDATE processing_jobs
+        SET total_pages = :totalPages,
+            processed_pages = :processedPages,
+            progress = :progress,
+            message = :message,
+            updated_at = :updatedAt
+        WHERE id = :id
+        """
+    )
+    suspend fun updateCheckpoint(
+        id: String,
+        totalPages: Int,
+        processedPages: Int,
+        progress: Float,
+        message: String,
+        updatedAt: Long
+    )
+
+    @Query(
+        """
+        UPDATE processing_jobs
+        SET status = 'CANCELLED',
+            message = 'Cancelled by user',
+            completion_time = :completionTime,
+            updated_at = :updatedAt
+        WHERE id = :id AND status IN ('WAITING', 'PREPARING', 'EXTRACTING', 'QUEUED', 'RUNNING')
+        """
+    )
+    suspend fun markCancelled(id: String, completionTime: Long, updatedAt: Long)
+
+    @Query(
+        """
+        UPDATE processing_jobs
+        SET status = 'CANCELLED',
+            message = 'Cancelled by user',
+            completion_time = :completionTime,
+            updated_at = :updatedAt
+        WHERE status IN ('WAITING', 'PREPARING', 'EXTRACTING', 'QUEUED', 'RUNNING')
+        """
+    )
+    suspend fun cancelAllPending(completionTime: Long, updatedAt: Long)
+
+    @Query(
+        """
+        UPDATE processing_jobs
+        SET status = 'WAITING',
+            message = 'Resuming from checkpoint after interruption',
+            updated_at = :updatedAt
+        WHERE status IN ('PREPARING', 'EXTRACTING', 'RUNNING')
+        """
+    )
+    suspend fun reconcileStaleRunningJobs(updatedAt: Long): Int
+
+    @Query(
+        """
+        UPDATE processing_jobs
+        SET status = 'WAITING',
+            message = 'Queued for retry',
+            error_details = NULL,
+            completion_time = NULL,
+            retry_count = retry_count + 1,
+            updated_at = :updatedAt
+        WHERE id = :id
+        """
+    )
+    suspend fun resetForRetry(id: String, updatedAt: Long)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(job: ProcessingJobEntity)

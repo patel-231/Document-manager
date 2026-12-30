@@ -33,8 +33,10 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.outlined.Description
 import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material.icons.outlined.TableChart
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -232,7 +234,24 @@ fun DocumentViewerScreen(
                     0 -> OriginalDocumentTab(
                         detail = detail,
                         file = state.originalFile,
-                        initialPage = initialPage
+                        initialPage = initialPage,
+                        onOpenExtractedText = { selectedTab = 1 },
+                        onOpenExternal = {
+                            if (state.originalFile?.exists() == true) {
+                                runCatching {
+                                    val uri = FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.fileprovider",
+                                        state.originalFile!!
+                                    )
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(uri, detail.document.mimeType)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Open original"))
+                                }
+                            }
+                        }
                     )
 
                     1 -> ExtractedTextTab(
@@ -295,7 +314,9 @@ fun DocumentViewerScreen(
 private fun OriginalDocumentTab(
     detail: DocumentDetail,
     file: File?,
-    initialPage: Int
+    initialPage: Int,
+    onOpenExtractedText: () -> Unit,
+    onOpenExternal: () -> Unit
 ) {
     if (file == null || !file.exists()) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -311,9 +332,106 @@ private fun OriginalDocumentTab(
     when (detail.document.documentType) {
         DocumentType.PDF -> PdfOriginalViewer(file = file, initialPage = initialPage)
         DocumentType.IMAGE -> ImageOriginalViewer(file = file, contentDescription = detail.document.title)
+        DocumentType.DOCX, DocumentType.XLSX -> OfficeDocumentCard(
+            detail = detail,
+            onOpenExtractedText = onOpenExtractedText,
+            onOpenExternal = onOpenExternal
+        )
         DocumentType.OTHER -> {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                 Text("Use Open original in the top bar to view this file type.")
+            }
+        }
+    }
+}
+
+@Composable
+private fun OfficeDocumentCard(
+    detail: DocumentDetail,
+    onOpenExtractedText: () -> Unit,
+    onOpenExternal: () -> Unit
+) {
+    val isSpreadsheet = detail.document.documentType == DocumentType.XLSX
+    val icon = if (isSpreadsheet) Icons.Outlined.TableChart else Icons.Outlined.Description
+    val typeLabel = if (isSpreadsheet) "Excel Spreadsheet (.xlsx)" else "Word Document (.docx)"
+    val sectionLabel = if (isSpreadsheet) {
+        "${detail.document.pageCount} sheet(s)"
+    } else {
+        "${detail.document.pageCount} section(s)"
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Surface(
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            shape = MaterialTheme.shapes.large,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primaryContainer,
+                    modifier = Modifier.size(64.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = typeLabel,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
+                Text(
+                    text = detail.document.originalFileName,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "$typeLabel · ${formatFileSize(detail.document.fileSizeBytes)} · $sectionLabel",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "DocVault keeps this original file untouched in private storage. Preview extracted text offline or open the original in an installed app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Button(
+                    onClick = onOpenExtractedText,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("viewer_office_view_text_button")
+                ) {
+                    Text("View extracted text")
+                }
+                FilledTonalButton(
+                    onClick = onOpenExternal,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("viewer_office_open_external_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Open original")
+                }
             }
         }
     }

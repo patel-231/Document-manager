@@ -52,8 +52,33 @@ class PdfStreamTextExtractor {
         }
 
         onProgress(0.15f, "Reading PDF structure")
-        val rawBytes = file.readBytes()
+        val rawBytes = runCatching { file.readBytes() }.getOrElse {
+            return ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = rendererPageCount,
+                pages = emptyList(),
+                note = "Unable to read PDF file bytes. Check available memory or storage."
+            )
+        }
         val latin1 = String(rawBytes, Charsets.ISO_8859_1)
+
+        if (!latin1.take(1024).contains("%PDF-")) {
+            return ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = 0,
+                pages = emptyList(),
+                note = "Corrupt or invalid PDF file header. Original file remains safely stored."
+            )
+        }
+
+        if (ENCRYPT_REGEX.containsMatchIn(latin1)) {
+            return ExtractionResult(
+                status = ExtractionStatus.FAILED,
+                pageCount = rendererPageCount.coerceAtLeast(1),
+                pages = emptyList(),
+                note = "This PDF is password-protected or encrypted and cannot be extracted locally."
+            )
+        }
 
         val objects = parseObjects(latin1, rawBytes)
         val cMap = buildCombinedToUnicodeCMap(objects, rawBytes)
@@ -484,5 +509,6 @@ class PdfStreamTextExtractor {
         private val REF_REGEX = Regex("""(\d+)\s+\d+\s+R""")
         private val BFCHAR_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
         private val BFRANGE_REGEX = Regex("""<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>""")
+        private val ENCRYPT_REGEX = Regex("""/Encrypt\s+\d+\s+\d+\s+R|/Encrypt\s*<<""")
     }
 }

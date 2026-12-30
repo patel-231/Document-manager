@@ -5,6 +5,7 @@ object NavRoutes {
     const val FILES = "files"
     const val SEARCH = "search"
     const val SETTINGS = "settings"
+    const val PROCESSING_HISTORY = "processing_history"
     const val VIEWER_BASE = "viewer"
     const val VIEWER_ARG_ID = "documentId"
     const val VIEWER_ARG_PAGE = "initialPage"

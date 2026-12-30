@@ -11,21 +11,44 @@ enum class ExtractionStatus(val label: String) {
 }
 
 enum class JobStatus(val label: String) {
-    QUEUED("Queued"),
-    RUNNING("Running"),
+    WAITING("Waiting"),
+    PREPARING("Preparing"),
+    EXTRACTING("Extracting"),
     COMPLETED("Completed"),
-    FAILED("Failed")
+    FAILED("Failed"),
+    CANCELLED("Cancelled");
+
+    val isActive: Boolean
+        get() = this == WAITING || this == PREPARING || this == EXTRACTING
+
+    companion object {
+        fun fromStored(raw: String): JobStatus = when (raw.uppercase()) {
+            "QUEUED", "WAITING" -> WAITING
+            "PREPARING" -> PREPARING
+            "RUNNING", "EXTRACTING" -> EXTRACTING
+            "COMPLETED" -> COMPLETED
+            "FAILED" -> FAILED
+            "CANCELLED", "CANCELED" -> CANCELLED
+            else -> WAITING
+        }
+    }
 }
 
 enum class DocumentType(val label: String) {
     PDF("PDF"),
     IMAGE("Image"),
+    DOCX("DOCX"),
+    XLSX("XLSX"),
     OTHER("File");
 
     companion object {
         fun fromMime(mimeType: String): DocumentType = when {
             mimeType.equals("application/pdf", ignoreCase = true) -> PDF
             mimeType.startsWith("image/", ignoreCase = true) -> IMAGE
+            mimeType.contains("wordprocessingml", ignoreCase = true) ||
+                mimeType.equals("application/msword", ignoreCase = true) -> DOCX
+            mimeType.contains("spreadsheetml", ignoreCase = true) ||
+                mimeType.equals("application/vnd.ms-excel", ignoreCase = true) -> XLSX
             else -> OTHER
         }
     }
@@ -102,9 +125,31 @@ data class ProcessingJob(
     val status: JobStatus,
     val progress: Float,
     val message: String,
+    val totalPages: Int = 0,
+    val processedPages: Int = 0,
+    val startTime: Long? = null,
+    val completionTime: Long? = null,
+    val errorDetails: String? = null,
+    val retryCount: Int = 0,
+    val batchId: String? = null,
+    val fileSizeBytes: Long = 0L,
     val createdAt: Long,
     val updatedAt: Long
 )
+
+data class ProcessingQueueSummary(
+    val activeJob: ProcessingJob? = null,
+    val waitingCount: Int = 0,
+    val runningCount: Int = 0,
+    val completedCount: Int = 0,
+    val failedCount: Int = 0,
+    val cancelledCount: Int = 0,
+    val totalCount: Int = 0,
+    val overallProgress: Float = 0f
+) {
+    val pendingCount: Int get() = waitingCount + runningCount
+    val isBusy: Boolean get() = pendingCount > 0
+}
 
 data class DocumentDetail(
     val document: Document,

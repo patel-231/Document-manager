@@ -50,6 +50,10 @@ import com.example.ui.components.UploadProgressBanner
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.util.formatFileSize
 
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.TextButton
+import com.example.domain.model.ProcessingQueueSummary
+
 @Composable
 fun HomeScreen(
     viewModel: HomeViewModel,
@@ -57,6 +61,7 @@ fun HomeScreen(
     onUploadImages: () -> Unit,
     onSearchClick: () -> Unit,
     onViewAllClick: () -> Unit,
+    onOpenProcessingHistory: () -> Unit,
     onDocumentClick: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -136,6 +141,17 @@ fun HomeScreen(
                 )
             }
 
+            if (state.queueSummary.totalCount > 0) {
+                item {
+                    HomeProcessingCard(
+                        summary = state.queueSummary,
+                        onOpenHistory = onOpenProcessingHistory,
+                        onCancelAll = viewModel::cancelAllProcessing,
+                        onRetryFailed = viewModel::retryFailedProcessing
+                    )
+                }
+            }
+
             item {
                 Surface(
                     modifier = Modifier
@@ -194,7 +210,7 @@ fun HomeScreen(
                             modifier = Modifier.size(19.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text("Upload PDFs", style = MaterialTheme.typography.labelLarge)
+                        Text("Files", style = MaterialTheme.typography.labelLarge)
                     }
 
                     FilledTonalButton(
@@ -372,5 +388,104 @@ private fun HeroMetricItem(value: String, label: String) {
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.72f)
         )
+    }
+}
+
+@Composable
+private fun HomeProcessingCard(
+    summary: ProcessingQueueSummary,
+    onOpenHistory: () -> Unit,
+    onCancelAll: () -> Unit,
+    onRetryFailed: () -> Unit
+) {
+    val pct = (summary.overallProgress * 100).toInt().coerceIn(0, 100)
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(MaterialTheme.shapes.large)
+            .clickable(onClick = onOpenHistory)
+            .testTag("home_processing_card"),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            1.dp,
+            if (summary.isBusy) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+            else MaterialTheme.colorScheme.outlineVariant
+        )
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (summary.isBusy) "Processing in background" else "Processing summary",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "$pct%",
+                    style = MaterialTheme.typography.titleSmall.copy(fontFamily = JetBrainsMonoFamily),
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+
+            summary.activeJob?.let { active ->
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = buildString {
+                        append(active.documentTitle)
+                        if (active.totalPages > 0) {
+                            append(" · Page ${active.processedPages.coerceAtMost(active.totalPages)} of ${active.totalPages}")
+                        }
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (summary.isBusy) {
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { summary.overallProgress.coerceIn(0f, 1f) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(CircleShape),
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.surfaceContainerHigh
+                )
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "${summary.completedCount} done · ${summary.pendingCount} pending · ${summary.failedCount} failed",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row {
+                    if (summary.isBusy) {
+                        TextButton(onClick = onCancelAll) {
+                            Text("Cancel", color = MaterialTheme.colorScheme.error)
+                        }
+                    } else if (summary.failedCount > 0) {
+                        TextButton(onClick = onRetryFailed) {
+                            Text("Retry")
+                        }
+                    }
+                    TextButton(onClick = onOpenHistory) {
+                        Text("History")
+                    }
+                }
+            }
+        }
     }
 }

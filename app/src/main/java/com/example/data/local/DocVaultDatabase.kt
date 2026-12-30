@@ -21,6 +21,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
+import androidx.room.migration.Migration
+
 @Database(
     entities = [
         CategoryEntity::class,
@@ -30,7 +32,7 @@ import kotlinx.coroutines.launch
         DocumentMetadataEntity::class,
         ProcessingJobEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class DocVaultDatabase : RoomDatabase() {
@@ -43,6 +45,22 @@ abstract class DocVaultDatabase : RoomDatabase() {
     companion object {
         const val DATABASE_NAME = "docvault_local.db"
         const val DEFAULT_CATEGORY_ID = "cat_general"
+
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN total_pages INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN processed_pages INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN start_time INTEGER")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN completion_time INTEGER")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN error_details TEXT")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN batch_id TEXT")
+                db.execSQL("ALTER TABLE processing_jobs ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_processing_jobs_created_at ON processing_jobs (created_at)")
+                db.execSQL("UPDATE processing_jobs SET status = 'WAITING' WHERE status = 'QUEUED'")
+                db.execSQL("UPDATE processing_jobs SET status = 'EXTRACTING' WHERE status = 'RUNNING'")
+            }
+        }
 
         val SYSTEM_CATEGORIES = listOf(
             CategoryEntity(id = "cat_general", name = "General", colorKey = "slate", isSystem = true),
@@ -62,6 +80,7 @@ abstract class DocVaultDatabase : RoomDatabase() {
                 DocVaultDatabase::class.java,
                 DATABASE_NAME
             )
+                .addMigrations(MIGRATION_1_2)
                 .addCallback(object : Callback() {
                     override fun onCreate(db: SupportSQLiteDatabase) {
                         super.onCreate(db)

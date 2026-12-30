@@ -43,14 +43,9 @@ class AppContainer(context: Context) {
 
     val processingManager: ProcessingManager by lazy {
         LocalProcessingManager(
+            context = appContext,
             documentDao = database.documentDao(),
-            pageDao = database.documentPageDao(),
-            metadataDao = database.documentMetadataDao(),
-            categoryDao = database.categoryDao(),
-            jobDao = database.processingJobDao(),
-            storageManager = fileStorageManager,
-            textExtractor = textExtractor,
-            metadataAnalyzer = metadataAnalyzer
+            jobDao = database.processingJobDao()
         )
     }
 

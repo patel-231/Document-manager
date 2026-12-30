@@ -246,6 +246,290 @@ class DocVaultRobolectricTest {
         scannedPdf.delete()
     }
 
+    @Test
+    fun roomMigration1To2_preservesDataAndMapsLegacyStatuses() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val dbFile = File(context.cacheDir, "migration_v1_test.db").apply { delete() }
+        val sqlite = android.database.sqlite.SQLiteDatabase.openOrCreateDatabase(dbFile, null)
+        try {
+            sqlite.execSQL(
+                """
+                CREATE TABLE processing_jobs (
+                    id TEXT NOT NULL PRIMARY KEY,
+                    document_id TEXT NOT NULL,
+                    document_title TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    progress REAL NOT NULL,
+                    message TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+            sqlite.execSQL(
+                "INSERT INTO processing_jobs VALUES ('j1', 'd1', 'Doc One', 'QUEUED', 0.0, 'Queued', 1000, 1000)"
+            )
+            sqlite.execSQL(
+                "INSERT INTO processing_jobs VALUES ('j2', 'd2', 'Doc Two', 'RUNNING', 0.5, 'Running', 2000, 2000)"
+            )
+            val supportDb = androidx.sqlite.db.framework.FrameworkSQLiteOpenHelperFactory()
+                .create(
+                    androidx.sqlite.db.SupportSQLiteOpenHelper.Configuration.builder(context)
+                        .name(dbFile.absolutePath)
+                        .callback(object : androidx.sqlite.db.SupportSQLiteOpenHelper.Callback(2) {
+                            override fun onCreate(db: androidx.sqlite.db.SupportSQLiteDatabase) {}
+                            override fun onUpgrade(db: androidx.sqlite.db.SupportSQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+                        })
+                        .build()
+                ).writableDatabase
+            DocVaultDatabase.MIGRATION_1_2.migrate(supportDb)
+
+            supportDb.query("SELECT id, status, total_pages, retry_count FROM processing_jobs ORDER BY created_at ASC").use { cursor ->
+                assertTrue(cursor.moveToFirst())
+                assertEquals("j1", cursor.getString(0))
+                assertEquals("WAITING", cursor.getString(1))
+                assertEquals(0, cursor.getInt(2))
+                assertEquals(0, cursor.getInt(3))
+                assertTrue(cursor.moveToNext())
+                assertEquals("j2", cursor.getString(0))
+                assertEquals("EXTRACTING", cursor.getString(1))
+            }
+            supportDb.close()
+        } finally {
+            sqlite.close()
+            dbFile.delete()
+        }
+    }
+
+    @Test
+    fun docxTextExtractor_parsesZippedWordDocumentXmlAndRejectsCorrupt() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val docxFile = File(context.cacheDir, "sample.docx")
+        java.util.zip.ZipOutputStream(docxFile.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("word/document.xml"))
+            val xml = """
+                <?xml version="1.0" encoding="UTF-8"?>
+                <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+                  <w:body>
+                    <w:p><w:r><w:t>Vendor Contract Renewal</w:t></w:r></w:p>
+                    <w:p><w:r><w:t>Effective Date: 2027-01-15</w:t></w:r></w:p>
+                  </w:body>
+                </w:document>
+            """.trimIndent()
+            zos.write(xml.toByteArray(Charsets.UTF_8))
+            zos.closeEntry()
+        }
+
+        val extractor = com.example.data.extraction.DocxTextExtractor()
+        val ok = extractor.extract(
+            file = docxFile,
+            onPageCheckpoint = { _, _ -> },
+            onProgress = { _, _ -> }
+        )
+        assertEquals(ExtractionStatus.COMPLETED, ok.status)
+        assertTrue(ok.pages.first().text.contains("Vendor Contract Renewal"))
+        assertTrue(ok.pages.first().text.contains("2027-01-15"))
+
+        val corrupt = File(context.cacheDir, "corrupt.docx").apply { writeBytes("not-a-zip".toByteArray()) }
+        val bad = extractor.extract(
+            file = corrupt,
+            onPageCheckpoint = { _, _ -> },
+            onProgress = { _, _ -> }
+        )
+        assertEquals(ExtractionStatus.FAILED, bad.status)
+
+        docxFile.delete()
+        corrupt.delete()
+    }
+
+    @Test
+    fun xlsxTextExtractor_parsesNamedSheetsAndSharedStrings() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val xlsxFile = File(context.cacheDir, "budget.xlsx")
+        java.util.zip.ZipOutputStream(xlsxFile.outputStream()).use { zos ->
+            zos.putNextEntry(java.util.zip.ZipEntry("xl/workbook.xml"))
+            zos.write(
+                """
+                <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <sheets><sheet name="Q1 Expenses" sheetId="1"/></sheets>
+                </workbook>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+
+            zos.putNextEntry(java.util.zip.ZipEntry("xl/sharedStrings.xml"))
+            zos.write(
+                """
+                <sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <si><t>Supplier</t></si>
+                  <si><t>Acme Steel</t></si>
+                </sst>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+
+            zos.putNextEntry(java.util.zip.ZipEntry("xl/worksheets/sheet1.xml"))
+            zos.write(
+                """
+                <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+                  <sheetData>
+                    <row r="1">
+                      <c r="A1" t="s"><v>0</v></c>
+                      <c r="B1" t="s"><v>1</v></c>
+                      <c r="C1"><v>4200</v></c>
+                    </row>
+                  </sheetData>
+                </worksheet>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            )
+            zos.closeEntry()
+        }
+
+        val extractor = com.example.data.extraction.XlsxTextExtractor()
+        val result = extractor.extract(xlsxFile) { _, _ -> }
+        assertEquals(ExtractionStatus.COMPLETED, result.status)
+        assertEquals(1, result.pages.size)
+        assertTrue(result.pages.first().text.contains("Q1 Expenses"))
+        assertTrue(result.pages.first().text.contains("Acme Steel"))
+        assertTrue(result.pages.first().text.contains("4200"))
+        xlsxFile.delete()
+    }
+
+    @Test
+    fun pdfTextExtractor_detectsEncryptedAndInvalidHeaders() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val extractor = PdfStreamTextExtractor()
+
+        val encrypted = File(context.cacheDir, "locked.pdf").apply {
+            writeBytes("%PDF-1.7\n1 0 obj\n<< /Encrypt 2 0 R >>\nendobj\n%%EOF\n".toByteArray())
+        }
+        val encResult = extractor.extract(encrypted) { _, _ -> }
+        assertEquals(ExtractionStatus.FAILED, encResult.status)
+        assertTrue(encResult.note.orEmpty().contains("password", ignoreCase = true))
+
+        val invalid = File(context.cacheDir, "bad.pdf").apply {
+            writeBytes("NOT_A_PDF_FILE".toByteArray())
+        }
+        val badResult = extractor.extract(invalid) { _, _ -> }
+        assertEquals(ExtractionStatus.FAILED, badResult.status)
+
+        encrypted.delete()
+        invalid.delete()
+    }
+
+    @Test
+    fun processingJobDao_handlesFifoCheckpointsCancellationRecoveryAndRetry() = runTest {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val db = DocVaultDatabase.buildInMemory(context)
+        try {
+            db.categoryDao().insertAll(DocVaultDatabase.SYSTEM_CATEGORIES)
+            val now = 10_000L
+            for (i in 1..2) {
+                db.documentDao().insert(
+                    DocumentEntity(
+                        id = "doc-$i",
+                        title = "Doc $i",
+                        originalFileName = "doc_$i.pdf",
+                        storedRelativePath = "vault/doc-$i/original.pdf",
+                        mimeType = "application/pdf",
+                        fileSizeBytes = 1024L,
+                        sha256Hash = "hash-$i",
+                        pageCount = 10,
+                        categoryId = DocVaultDatabase.DEFAULT_CATEGORY_ID,
+                        extractionStatus = ExtractionStatus.PENDING.name,
+                        uploadedAt = now + i,
+                        updatedAt = now + i
+                    )
+                )
+            }
+            val dao = db.processingJobDao()
+            dao.upsert(
+                com.example.data.local.entity.ProcessingJobEntity(
+                    id = "job-1",
+                    documentId = "doc-1",
+                    documentTitle = "Doc 1",
+                    status = com.example.domain.model.JobStatus.WAITING.name,
+                    progress = 0f,
+                    message = "Waiting",
+                    createdAt = 100L,
+                    updatedAt = 100L
+                )
+            )
+            dao.upsert(
+                com.example.data.local.entity.ProcessingJobEntity(
+                    id = "job-2",
+                    documentId = "doc-2",
+                    documentTitle = "Doc 2",
+                    status = com.example.domain.model.JobStatus.WAITING.name,
+                    progress = 0f,
+                    message = "Waiting",
+                    createdAt = 200L,
+                    updatedAt = 200L
+                )
+            )
+
+            // Duplicate check + FIFO ordering
+            assertEquals("job-1", dao.getActiveJobForDocument("doc-1")?.id)
+            assertEquals("job-1", dao.getNextWaitingJob()?.id)
+
+            // Checkpoint update + stale running recovery
+            dao.upsert(dao.getById("job-1")!!.copy(status = com.example.domain.model.JobStatus.EXTRACTING.name))
+            dao.updateCheckpoint("job-1", totalPages = 10, processedPages = 4, progress = 0.4f, message = "Page 4 of 10", updatedAt = 300L)
+            dao.reconcileStaleRunningJobs(400L)
+            val recovered = dao.getById("job-1")!!
+            assertEquals("WAITING", recovered.status)
+            assertEquals(4, recovered.processedPages)
+
+            // Cancel single job & cancel remaining
+            dao.markCancelled("job-1", 500L, 500L)
+            assertEquals("CANCELLED", dao.getById("job-1")!!.status)
+            dao.cancelAllPending(600L, 600L)
+            assertEquals("CANCELLED", dao.getById("job-2")!!.status)
+
+            // Retry resets status cleanly while preserving checkpoint page count
+            dao.resetForRetry("job-1", 700L)
+            val retried = dao.getById("job-1")!!
+            assertEquals("WAITING", retried.status)
+            assertEquals(4, retried.processedPages)
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun queueSummary_computesOverallProgressAcrossActiveBatch() {
+        val jobs = listOf(
+            com.example.domain.model.ProcessingJob(
+                id = "1", documentId = "d1", documentTitle = "A",
+                status = com.example.domain.model.JobStatus.COMPLETED, progress = 1f,
+                message = "Done", createdAt = 1L, updatedAt = 2L, batchId = "b1"
+            ),
+            com.example.domain.model.ProcessingJob(
+                id = "2", documentId = "d2", documentTitle = "B",
+                status = com.example.domain.model.JobStatus.EXTRACTING, progress = 0.5f,
+                message = "Page 5 of 10", totalPages = 10, processedPages = 5,
+                createdAt = 2L, updatedAt = 3L, batchId = "b1"
+            ),
+            com.example.domain.model.ProcessingJob(
+                id = "3", documentId = "d3", documentTitle = "C",
+                status = com.example.domain.model.JobStatus.WAITING, progress = 0f,
+                message = "Waiting", createdAt = 3L, updatedAt = 3L, batchId = "b1"
+            ),
+            com.example.domain.model.ProcessingJob(
+                id = "0", documentId = "d0", documentTitle = "Old",
+                status = com.example.domain.model.JobStatus.FAILED, progress = 0f,
+                message = "Old error", createdAt = 0L, updatedAt = 0L, batchId = "b0"
+            )
+        )
+        val summary = com.example.data.processing.LocalProcessingManager.buildQueueSummary(jobs)
+        assertEquals("2", summary.activeJob?.id)
+        assertEquals(1, summary.waitingCount)
+        assertEquals(1, summary.runningCount)
+        assertEquals(1, summary.completedCount)
+        assertEquals(1, summary.failedCount)
+        assertEquals(0.5f, summary.overallProgress, 0.01f)
+    }
+
     private fun deflate(input: ByteArray): ByteArray {
         val deflater = Deflater()
         deflater.setInput(input)

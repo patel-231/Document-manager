@@ -68,21 +68,29 @@ fun DocumentTypeAvatar(
     val containerColor = when (documentType) {
         DocumentType.PDF -> MaterialTheme.colorScheme.primaryContainer
         DocumentType.IMAGE -> MaterialTheme.colorScheme.secondaryContainer
+        DocumentType.DOCX -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f)
+        DocumentType.XLSX -> MaterialTheme.colorScheme.tertiaryContainer
         DocumentType.OTHER -> MaterialTheme.colorScheme.surfaceContainerHigh
     }
     val tintColor = when (documentType) {
         DocumentType.PDF -> MaterialTheme.colorScheme.primary
         DocumentType.IMAGE -> MaterialTheme.colorScheme.secondary
+        DocumentType.DOCX -> MaterialTheme.colorScheme.onPrimaryContainer
+        DocumentType.XLSX -> MaterialTheme.colorScheme.tertiary
         DocumentType.OTHER -> MaterialTheme.colorScheme.onSurfaceVariant
     }
     val icon = when (documentType) {
         DocumentType.PDF -> Icons.Rounded.PictureAsPdf
         DocumentType.IMAGE -> Icons.Outlined.Image
+        DocumentType.DOCX -> Icons.Outlined.Description
+        DocumentType.XLSX -> Icons.Outlined.Description
         DocumentType.OTHER -> Icons.Outlined.Description
     }
     val desc = when (documentType) {
         DocumentType.PDF -> "PDF document"
         DocumentType.IMAGE -> "Image document"
+        DocumentType.DOCX -> "Word DOCX document"
+        DocumentType.XLSX -> "Excel XLSX spreadsheet"
         DocumentType.OTHER -> "Document file"
     }
 

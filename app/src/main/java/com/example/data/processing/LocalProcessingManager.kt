@@ -1,218 +1,189 @@
 package com.example.data.processing
 
-import com.example.data.local.DocVaultDatabase
-import com.example.data.local.dao.CategoryDao
+import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.ExistingWorkPolicy
+import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.WorkManager
 import com.example.data.local.dao.DocumentDao
-import com.example.data.local.dao.DocumentMetadataDao
-import com.example.data.local.dao.DocumentPageDao
 import com.example.data.local.dao.ProcessingJobDao
-import com.example.data.local.entity.DocumentMetadataEntity
-import com.example.data.local.entity.DocumentPageEntity
 import com.example.data.local.entity.ProcessingJobEntity
 import com.example.data.local.toDomain
-import com.example.domain.extraction.DocumentMetadataAnalyzer
-import com.example.domain.extraction.DocumentTextExtractor
-import com.example.domain.model.ExtractionStatus
 import com.example.domain.model.JobStatus
 import com.example.domain.model.ProcessingJob
+import com.example.domain.model.ProcessingQueueSummary
 import com.example.domain.processing.ProcessingManager
-import com.example.domain.storage.FileStorageManager
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 
 /**
- * Background local document processing queue.
- * Processes extraction jobs sequentially on Dispatchers.IO without blocking UI,
- * updates Room status reactively, and never logs document contents.
+ * WorkManager-backed persistent processing queue.
+ * - Prevents duplicate active jobs per document
+ * - Uses unique WorkManager work name to guarantee single sequential queue runner
+ * - Reconciles stale jobs after process death or device restart
+ * - Supports safe cancellation and checkpoint-based retry/resumption
  */
 class LocalProcessingManager(
+    private val context: Context,
     private val documentDao: DocumentDao,
-    private val pageDao: DocumentPageDao,
-    private val metadataDao: DocumentMetadataDao,
-    private val categoryDao: CategoryDao,
-    private val jobDao: ProcessingJobDao,
-    private val storageManager: FileStorageManager,
-    private val textExtractor: DocumentTextExtractor,
-    private val metadataAnalyzer: DocumentMetadataAnalyzer
+    private val jobDao: ProcessingJobDao
 ) : ProcessingManager {
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val processingMutex = Mutex()
+    private val workManager: WorkManager by lazy { WorkManager.getInstance(context) }
 
     override val activeJobs: Flow<List<ProcessingJob>> =
         jobDao.observeAll().map { rows -> rows.map { it.toDomain() } }
 
-    override suspend fun enqueueExtraction(documentId: String, documentTitle: String) {
+    override val queueSummary: Flow<ProcessingQueueSummary> =
+        activeJobs.map { jobs -> buildQueueSummary(jobs) }
+
+    override suspend fun enqueueExtraction(
+        documentId: String,
+        documentTitle: String,
+        batchId: String?
+    ) = withContext(Dispatchers.IO) {
+        // Prevent duplicate active jobs for the same document
+        val existingActive = jobDao.getActiveJobForDocument(documentId)
+        if (existingActive != null) {
+            scheduleQueueWorker()
+            return@withContext
+        }
+
+        val doc = documentDao.getById(documentId)
         val now = System.currentTimeMillis()
         val job = ProcessingJobEntity(
             id = UUID.randomUUID().toString(),
             documentId = documentId,
             documentTitle = documentTitle,
-            status = JobStatus.QUEUED.name,
-            progress = 0.05f,
-            message = "Queued for local extraction",
+            status = JobStatus.WAITING.name,
+            progress = 0f,
+            message = "Waiting in background queue",
+            totalPages = doc?.pageCount ?: 0,
+            processedPages = 0,
+            fileSizeBytes = doc?.fileSizeBytes ?: 0L,
+            batchId = batchId,
             createdAt = now,
             updatedAt = now
         )
         jobDao.upsert(job)
-        scope.launch {
-            runJob(job)
+        scheduleQueueWorker()
+    }
+
+    override suspend fun cancelJob(jobId: String) = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val target = jobDao.getById(jobId) ?: return@withContext
+        val wasRunning = JobStatus.fromStored(target.status) in setOf(JobStatus.PREPARING, JobStatus.EXTRACTING)
+        jobDao.markCancelled(jobId, now, now)
+
+        val remainingPending = jobDao.getAllPendingJobs()
+        if (remainingPending.isEmpty()) {
+            workManager.cancelUniqueWork(DocumentProcessingWorker.UNIQUE_WORK_NAME)
+            ProcessingNotificationHelper.clearOngoing(context)
+        } else if (wasRunning) {
+            // Restart unique worker cleanly so it picks up the next waiting job
+            workManager.cancelUniqueWork(DocumentProcessingWorker.UNIQUE_WORK_NAME)
+            scheduleQueueWorker(replace = true)
         }
     }
 
-    override suspend fun retryFailedJobs() {
+    override suspend fun cancelAll() = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        jobDao.cancelAllPending(now, now)
+        workManager.cancelUniqueWork(DocumentProcessingWorker.UNIQUE_WORK_NAME)
+        ProcessingNotificationHelper.clearOngoing(context)
+    }
+
+    override suspend fun retryJob(jobId: String) = withContext(Dispatchers.IO) {
+        val job = jobDao.getById(jobId) ?: return@withContext
+        if (JobStatus.fromStored(job.status) == JobStatus.COMPLETED) return@withContext
+        jobDao.resetForRetry(jobId, System.currentTimeMillis())
+        scheduleQueueWorker()
+    }
+
+    override suspend fun retryFailedJobs() = withContext(Dispatchers.IO) {
         val failed = jobDao.getFailedJobs()
+        if (failed.isEmpty()) return@withContext
+        val now = System.currentTimeMillis()
         for (job in failed) {
-            enqueueExtraction(job.documentId, job.documentTitle)
+            jobDao.resetForRetry(job.id, now)
+        }
+        scheduleQueueWorker()
+    }
+
+    override suspend fun reconcileAndResumeIfNeeded() = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        jobDao.reconcileStaleRunningJobs(now)
+        val pending = jobDao.getAllPendingJobs()
+        if (pending.isNotEmpty()) {
+            scheduleQueueWorker()
+        } else {
+            ProcessingNotificationHelper.clearOngoing(context)
         }
     }
 
-    private suspend fun runJob(initialJob: ProcessingJobEntity) {
-        processingMutex.withLock {
-            val doc = documentDao.getById(initialJob.documentId) ?: return@withLock
-            val startNow = System.currentTimeMillis()
-            jobDao.upsert(
-                initialJob.copy(
-                    status = JobStatus.RUNNING.name,
-                    progress = 0.1f,
-                    message = "Opening local original",
-                    updatedAt = startNow
-                )
+    private fun scheduleQueueWorker(replace: Boolean = false) {
+        val request = OneTimeWorkRequestBuilder<DocumentProcessingWorker>()
+            .setBackoffCriteria(
+                BackoffPolicy.EXPONENTIAL,
+                30L,
+                TimeUnit.SECONDS
             )
-            documentDao.updateExtractionState(
-                id = doc.id,
-                status = ExtractionStatus.PROCESSING.name,
-                note = "Extracting text locally…",
-                pageCount = doc.pageCount,
-                updatedAt = startNow
-            )
+            .build()
 
-            try {
-                val file = storageManager.getFile(doc.storedRelativePath)
-                val result = textExtractor.extract(file, doc.mimeType) { progress, message ->
-                    scope.launch {
-                        jobDao.upsert(
-                            initialJob.copy(
-                                status = JobStatus.RUNNING.name,
-                                progress = progress.coerceIn(0.1f, 0.9f),
-                                message = message,
-                                updatedAt = System.currentTimeMillis()
-                            )
-                        )
-                    }
-                }
+        val policy = if (replace) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP
+        workManager.enqueueUniqueWork(
+            DocumentProcessingWorker.UNIQUE_WORK_NAME,
+            policy,
+            request
+        )
+    }
 
-                // Preserve any manual text entries the user previously saved if auto-extraction found none
-                val existingManualPages = pageDao.getByDocumentId(doc.id).filter { it.isManualEntry }
-                val finalStatus = if (result.pages.isEmpty() && existingManualPages.isNotEmpty()) {
-                    ExtractionStatus.COMPLETED
-                } else {
-                    result.status
-                }
+    companion object {
+        fun buildQueueSummary(jobs: List<ProcessingJob>): ProcessingQueueSummary {
+            if (jobs.isEmpty()) return ProcessingQueueSummary()
+            val waiting = jobs.count { it.status == JobStatus.WAITING }
+            val running = jobs.count { it.status == JobStatus.PREPARING || it.status == JobStatus.EXTRACTING }
+            val completed = jobs.count { it.status == JobStatus.COMPLETED }
+            val failed = jobs.count { it.status == JobStatus.FAILED }
+            val cancelled = jobs.count { it.status == JobStatus.CANCELLED }
+            val activeJob = jobs.firstOrNull { it.status == JobStatus.EXTRACTING }
+                ?: jobs.firstOrNull { it.status == JobStatus.PREPARING }
+                ?: jobs.firstOrNull { it.status == JobStatus.WAITING }
 
-                if (result.pages.isNotEmpty()) {
-                    pageDao.deleteByDocumentId(doc.id)
-                    pageDao.insertAll(
-                        result.pages.map { page ->
-                            DocumentPageEntity(
-                                documentId = doc.id,
-                                pageNumber = page.pageNumber,
-                                extractedText = page.text,
-                                isManualEntry = false,
-                                widthPx = page.widthPx,
-                                heightPx = page.heightPx
-                            )
-                        }
-                    )
-                }
-
-                val existingMeta = metadataDao.getByDocumentId(doc.id)
-                val analyzed = metadataAnalyzer.analyze(
-                    documentId = doc.id,
-                    originalFileName = doc.originalFileName,
-                    pages = result.pages,
-                    imageWidthPx = result.imageWidthPx,
-                    imageHeightPx = result.imageHeightPx,
-                    capturedDate = result.capturedDate
-                )
-
-                metadataDao.upsert(
-                    DocumentMetadataEntity(
-                        documentId = doc.id,
-                        detectedType = analyzed.detectedType,
-                        suggestedTitle = analyzed.suggestedTitle,
-                        keywords = analyzed.keywords,
-                        detectedDates = analyzed.detectedDates,
-                        referenceNumbers = analyzed.referenceNumbers,
-                        imageWidthPx = analyzed.imageWidthPx,
-                        imageHeightPx = analyzed.imageHeightPx,
-                        capturedDate = analyzed.capturedDate,
-                        notes = existingMeta?.notes.orEmpty()
-                    )
-                )
-
-                // Auto-assign detected category only if document is currently in default General category
-                val suggestedCategory = analyzed.detectedType?.let { typeName ->
-                    categoryDao.getByName(typeName)
-                }
-                if (doc.categoryId == DocVaultDatabase.DEFAULT_CATEGORY_ID &&
-                    suggestedCategory != null &&
-                    suggestedCategory.id != doc.categoryId
-                ) {
-                    documentDao.updateTitleAndCategory(
-                        id = doc.id,
-                        title = doc.title,
-                        categoryId = suggestedCategory.id,
-                        updatedAt = System.currentTimeMillis()
-                    )
-                }
-
-                val doneNow = System.currentTimeMillis()
-                documentDao.updateExtractionState(
-                    id = doc.id,
-                    status = finalStatus.name,
-                    note = result.note,
-                    pageCount = result.pageCount.coerceAtLeast(1),
-                    updatedAt = doneNow
-                )
-
-                jobDao.upsert(
-                    initialJob.copy(
-                        status = JobStatus.COMPLETED.name,
-                        progress = 1f,
-                        message = when (finalStatus) {
-                            ExtractionStatus.COMPLETED -> "Indexed ${result.pages.size.coerceAtLeast(existingManualPages.size)} page(s)"
-                            ExtractionStatus.NO_TEXT_FOUND -> "No embedded text found"
-                            else -> result.note ?: "Finished"
-                        },
-                        updatedAt = doneNow
-                    )
-                )
-            } catch (_: Throwable) {
-                val failNow = System.currentTimeMillis()
-                documentDao.updateExtractionState(
-                    id = doc.id,
-                    status = ExtractionStatus.FAILED.name,
-                    note = "Local extraction encountered an error. Your original file remains safe.",
-                    pageCount = doc.pageCount.coerceAtLeast(1),
-                    updatedAt = failNow
-                )
-                jobDao.upsert(
-                    initialJob.copy(
-                        status = JobStatus.FAILED.name,
-                        progress = 1f,
-                        message = "Extraction failed",
-                        updatedAt = failNow
-                    )
-                )
+            // Focus overall progress on the active batch when busy, otherwise overall history
+            val scopeJobs = if (activeJob?.batchId != null) {
+                jobs.filter { it.batchId == activeJob.batchId }
+            } else if (running + waiting > 0) {
+                val activeList = jobs.filter { it.status.isActive }
+                val latestBatch = activeList.mapNotNull { it.batchId }.firstOrNull()
+                if (latestBatch != null) jobs.filter { it.batchId == latestBatch } else activeList
+            } else {
+                jobs
             }
+
+            val progressSum = scopeJobs.sumOf { job ->
+                when (job.status) {
+                    JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.CANCELLED -> 1.0
+                    JobStatus.PREPARING, JobStatus.EXTRACTING -> job.progress.coerceIn(0f, 0.99f).toDouble()
+                    JobStatus.WAITING -> 0.0
+                }
+            }
+            val overall = if (scopeJobs.isEmpty()) 0f else (progressSum / scopeJobs.size).toFloat().coerceIn(0f, 1f)
+
+            return ProcessingQueueSummary(
+                activeJob = activeJob,
+                waitingCount = waiting,
+                runningCount = running,
+                completedCount = completed,
+                failedCount = failed,
+                cancelledCount = cancelled,
+                totalCount = jobs.size,
+                overallProgress = overall
+            )
         }
     }
 }

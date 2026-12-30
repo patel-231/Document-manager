@@ -1,6 +1,9 @@
 package com.example
 
+import android.Manifest
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -25,6 +28,7 @@ import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -34,8 +38,12 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -45,6 +53,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavGraph.Companion.findStartDestination
@@ -54,6 +65,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.data.processing.ProcessingNotificationHelper
 import com.example.di.AppContainer
 import com.example.domain.model.ThemePreference
 import com.example.domain.model.UploadSummary
@@ -63,6 +75,8 @@ import com.example.ui.screens.files.FilesScreen
 import com.example.ui.screens.files.FilesViewModel
 import com.example.ui.screens.home.HomeScreen
 import com.example.ui.screens.home.HomeViewModel
+import com.example.ui.screens.processing.ProcessingHistoryScreen
+import com.example.ui.screens.processing.ProcessingHistoryViewModel
 import com.example.ui.screens.search.SearchScreen
 import com.example.ui.screens.search.SearchViewModel
 import com.example.ui.screens.settings.SettingsScreen
@@ -72,6 +86,23 @@ import com.example.ui.screens.viewer.DocumentViewerViewModel
 import com.example.ui.theme.DocVaultTheme
 import com.example.ui.util.resolveImportRequest
 import kotlinx.coroutines.launch
+
+private const val MIME_PDF = "application/pdf"
+private const val MIME_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+private const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+private val supportedDocumentMimeTypes = arrayOf(
+    MIME_PDF,
+    "image/*",
+    MIME_DOCX,
+    MIME_XLSX
+)
+
+private val supportedFileMimeTypes = arrayOf(
+    MIME_PDF,
+    MIME_DOCX,
+    MIME_XLSX
+)
 
 private data class NavDestination(
     val route: String,
@@ -113,40 +144,105 @@ private val topLevelDestinations = listOf(
 )
 
 class MainActivity : ComponentActivity() {
+    private val openHistoryRequestCounter = mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        if (intent?.getBooleanExtra(ProcessingNotificationHelper.EXTRA_OPEN_PROCESSING_HISTORY, false) == true) {
+            openHistoryRequestCounter.intValue++
+            intent.removeExtra(ProcessingNotificationHelper.EXTRA_OPEN_PROCESSING_HISTORY)
+        }
         val container = (application as DocVaultApp).container
         setContent {
             val themePref by container.settingsPreferences.themePreference
                 .collectAsStateWithLifecycle(initialValue = ThemePreference.SYSTEM)
             DocVaultTheme(themePreference = themePref) {
-                DocVaultRoot(container = container)
+                DocVaultRoot(
+                    container = container,
+                    openHistoryTrigger = openHistoryRequestCounter.intValue
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.getBooleanExtra(ProcessingNotificationHelper.EXTRA_OPEN_PROCESSING_HISTORY, false)) {
+            openHistoryRequestCounter.intValue++
+            intent.removeExtra(ProcessingNotificationHelper.EXTRA_OPEN_PROCESSING_HISTORY)
         }
     }
 }
 
 @Composable
-private fun DocVaultRoot(container: AppContainer) {
+private fun DocVaultRoot(
+    container: AppContainer,
+    openHistoryTrigger: Int
+) {
     val navController = rememberNavController()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val scope = rememberCoroutineScope()
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
     val showTopLevelChrome = currentRoute in topLevelDestinations.map { it.route }
 
     var uploadSummary by remember { mutableStateOf<UploadSummary?>(null) }
+    var hasNotificationPermission by remember {
+        mutableStateOf(ProcessingNotificationHelper.hasNotificationPermission(context))
+    }
+    var showNotificationRationale by remember { mutableStateOf(false) }
+    var hasPromptedOnceForBatch by remember { mutableStateOf(false) }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        hasNotificationPermission = ProcessingNotificationHelper.hasNotificationPermission(context)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasNotificationPermission = ProcessingNotificationHelper.hasNotificationPermission(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(openHistoryTrigger) {
+        if (openHistoryTrigger > 0) {
+            navController.navigate(NavRoutes.PROCESSING_HISTORY) {
+                launchSingleTop = true
+            }
+        }
+    }
+
+    fun requestNotificationsWithRationale() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission) {
+            showNotificationRationale = true
+        }
+    }
 
     fun handlePickedUris(uris: List<Uri>) {
         if (uris.isEmpty()) return
         scope.launch {
             val requests = uris.map { uri -> resolveImportRequest(context, uri) }
             uploadSummary = container.documentRepository.importDocuments(requests)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasNotificationPermission &&
+                !hasPromptedOnceForBatch &&
+                (uploadSummary?.importedCount ?: 0) > 0
+            ) {
+                hasPromptedOnceForBatch = true
+                showNotificationRationale = true
+            }
         }
     }
 
-    val pdfPickerLauncher = rememberLauncherForActivityResult(
+    val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments()
     ) { uris -> handlePickedUris(uris) }
 
@@ -201,14 +297,14 @@ private fun DocVaultRoot(container: AppContainer) {
             floatingActionButton = {
                 if (currentRoute == NavRoutes.FILES) {
                     FloatingActionButton(
-                        onClick = { mixedPickerLauncher.launch(arrayOf("application/pdf", "image/*")) },
+                        onClick = { mixedPickerLauncher.launch(supportedDocumentMimeTypes) },
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = MaterialTheme.colorScheme.onPrimary,
                         modifier = Modifier.testTag("files_upload_fab")
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.Add,
-                            contentDescription = "Upload PDFs or images"
+                            contentDescription = "Upload PDF, image, DOCX, or XLSX files"
                         )
                     }
                 }
@@ -249,14 +345,22 @@ private fun DocVaultRoot(container: AppContainer) {
                     ) {
                         composable(NavRoutes.HOME) {
                             val vm: HomeViewModel = viewModel(
-                                factory = HomeViewModel.Factory(container.documentRepository)
+                                factory = HomeViewModel.Factory(
+                                    repository = container.documentRepository,
+                                    processingManager = container.processingManager
+                                )
                             )
                             HomeScreen(
                                 viewModel = vm,
-                                onUploadPdfs = { pdfPickerLauncher.launch(arrayOf("application/pdf")) },
+                                onUploadPdfs = { filePickerLauncher.launch(supportedFileMimeTypes) },
                                 onUploadImages = { imagePickerLauncher.launch(arrayOf("image/*")) },
                                 onSearchClick = { onNavigateTab(NavRoutes.SEARCH) },
                                 onViewAllClick = { onNavigateTab(NavRoutes.FILES) },
+                                onOpenProcessingHistory = {
+                                    navController.navigate(NavRoutes.PROCESSING_HISTORY) {
+                                        launchSingleTop = true
+                                    }
+                                },
                                 onDocumentClick = { docId ->
                                     navController.navigate(NavRoutes.viewerRoute(docId))
                                 }
@@ -270,7 +374,7 @@ private fun DocVaultRoot(container: AppContainer) {
                             FilesScreen(
                                 viewModel = vm,
                                 onUploadAny = {
-                                    mixedPickerLauncher.launch(arrayOf("application/pdf", "image/*"))
+                                    mixedPickerLauncher.launch(supportedDocumentMimeTypes)
                                 },
                                 onDocumentClick = { docId ->
                                     navController.navigate(NavRoutes.viewerRoute(docId))
@@ -299,7 +403,31 @@ private fun DocVaultRoot(container: AppContainer) {
                                     processingManager = container.processingManager
                                 )
                             )
-                            SettingsScreen(viewModel = vm)
+                            SettingsScreen(
+                                viewModel = vm,
+                                hasNotificationPermission = hasNotificationPermission,
+                                onRequestNotifications = ::requestNotificationsWithRationale,
+                                onOpenProcessingHistory = {
+                                    navController.navigate(NavRoutes.PROCESSING_HISTORY) {
+                                        launchSingleTop = true
+                                    }
+                                }
+                            )
+                        }
+
+                        composable(NavRoutes.PROCESSING_HISTORY) {
+                            val vm: ProcessingHistoryViewModel = viewModel(
+                                factory = ProcessingHistoryViewModel.Factory(container.processingManager)
+                            )
+                            ProcessingHistoryScreen(
+                                viewModel = vm,
+                                hasNotificationPermission = hasNotificationPermission,
+                                onRequestNotifications = ::requestNotificationsWithRationale,
+                                onDocumentClick = { docId ->
+                                    navController.navigate(NavRoutes.viewerRoute(docId))
+                                },
+                                onBack = { navController.popBackStack() }
+                            )
                         }
 
                         composable(
@@ -332,6 +460,39 @@ private fun DocVaultRoot(container: AppContainer) {
                 }
             }
         }
+    }
+
+    if (showNotificationRationale) {
+        AlertDialog(
+            onDismissRequest = { showNotificationRationale = false },
+            title = { Text("Enable live processing updates?") },
+            text = {
+                Text(
+                    "Allow notifications so DocVault can show live background progress, let you cancel a queue from the shade, and alert you when documents finish extracting. Only filenames and page counts are shown—never document text."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showNotificationRationale = false
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    },
+                    modifier = Modifier.testTag("notification_rationale_allow_button")
+                ) {
+                    Text("Allow")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showNotificationRationale = false },
+                    modifier = Modifier.testTag("notification_rationale_not_now_button")
+                ) {
+                    Text("Not now")
+                }
+            }
+        )
     }
 
     uploadSummary?.let { summary ->

@@ -124,7 +124,8 @@ data class DocumentMetadataEntity(
     ],
     indices = [
         Index(value = ["document_id"]),
-        Index(value = ["status"])
+        Index(value = ["status"]),
+        Index(value = ["created_at"])
     ]
 )
 data class ProcessingJobEntity(
@@ -134,6 +135,14 @@ data class ProcessingJobEntity(
     val status: String,
     val progress: Float,
     val message: String,
+    @ColumnInfo(name = "total_pages") val totalPages: Int = 0,
+    @ColumnInfo(name = "processed_pages") val processedPages: Int = 0,
+    @ColumnInfo(name = "start_time") val startTime: Long? = null,
+    @ColumnInfo(name = "completion_time") val completionTime: Long? = null,
+    @ColumnInfo(name = "error_details") val errorDetails: String? = null,
+    @ColumnInfo(name = "retry_count") val retryCount: Int = 0,
+    @ColumnInfo(name = "batch_id") val batchId: String? = null,
+    @ColumnInfo(name = "file_size_bytes") val fileSizeBytes: Long = 0L,
     @ColumnInfo(name = "created_at") val createdAt: Long,
     @ColumnInfo(name = "updated_at") val updatedAt: Long
 )

@@ -19,6 +19,7 @@ import com.example.domain.model.ExtractionStatus
 import com.example.domain.model.ImportRequest
 import com.example.domain.model.IntegrityReport
 import com.example.domain.model.ProcessingJob
+import com.example.domain.model.ProcessingQueueSummary
 import com.example.domain.model.SearchFilter
 import com.example.domain.model.SearchResultItem
 import com.example.domain.model.StorageStats
@@ -65,6 +66,8 @@ class LocalDocumentRepository(
         categoryDao.observeAllWithCounts().map { rows -> rows.map { it.toDomain() } }
 
     override val processingJobs: Flow<List<ProcessingJob>> = processingManager.activeJobs
+
+    override val queueSummary: Flow<ProcessingQueueSummary> = processingManager.queueSummary
 
     override val storageStats: Flow<StorageStats> = combine(
         allDocuments,
@@ -118,6 +121,7 @@ class LocalDocumentRepository(
             // Ensure default system categories exist before FK insert
             categoryDao.insertAll(DocVaultDatabase.SYSTEM_CATEGORIES)
             val autoExtract = settingsPreferences.autoExtractEnabled.first()
+            val batchId = UUID.randomUUID().toString()
 
             var importedCount = 0
             val duplicates = mutableListOf<String>()
@@ -178,7 +182,7 @@ class LocalDocumentRepository(
                     importedCount++
 
                     if (autoExtract) {
-                        processingManager.enqueueExtraction(documentId, cleanTitle)
+                        processingManager.enqueueExtraction(documentId, cleanTitle, batchId = batchId)
                     }
                 } catch (_: Throwable) {
                     storageManager.deleteDocumentDirectory(documentId)

@@ -25,13 +25,14 @@ interface DocumentTextExtractor {
     suspend fun extract(
         file: File,
         mimeType: String,
+        resumeFromPage: Int = 0,
+        onPageCheckpoint: suspend (page: ExtractedPage, totalPages: Int) -> Unit = { _, _ -> },
         onProgress: (Float, String) -> Unit
     ): ExtractionResult
 }
 
 /**
- * Future plug-in boundary for local OCR engines (e.g., Tesseract / Gemma vision).
- * Phase 1 ships with no bundled OCR binary; scanned PDFs and images remain honestly flagged.
+ * Pluggable boundary for local OCR engines (bundled ML Kit on-device OCR in Phase 2).
  */
 interface OcrEngine {
     val isAvailable: Boolean
@@ -41,6 +42,11 @@ interface OcrEngine {
         mimeType: String,
         onProgress: (Float, String) -> Unit = { _, _ -> }
     ): List<ExtractedPage>
+
+    suspend fun recognizePdfPage(
+        file: File,
+        pageNumberOneBased: Int
+    ): ExtractedPage? = null
 }
 
 interface DocumentMetadataAnalyzer {

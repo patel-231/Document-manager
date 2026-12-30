@@ -127,6 +127,43 @@ class MlKitOcrEngine : OcrEngine {
         return pagesOut
     }
 
+    override suspend fun recognizePdfPage(
+        file: File,
+        pageNumberOneBased: Int
+    ): ExtractedPage? = withContext(Dispatchers.IO) {
+        if (!file.exists() || pageNumberOneBased < 1) return@withContext null
+        runCatching {
+            ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { renderer ->
+                    val index = pageNumberOneBased - 1
+                    if (index !in 0 until renderer.pageCount) return@withContext null
+                    val pageBitmap = renderer.openPage(index).use { page ->
+                        val targetWidth = PDF_OCR_RENDER_WIDTH_PX
+                        val scale = targetWidth.toFloat() / page.width.coerceAtLeast(1)
+                        val targetHeight = (page.height * scale).toInt().coerceIn(200, 3200)
+                        Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888).also { bmp ->
+                            bmp.eraseColor(Color.WHITE)
+                            page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                        }
+                    }
+                    try {
+                        val visionText = processInputImage(InputImage.fromBitmap(pageBitmap, 0))
+                        val formatted = formatVisionText(visionText)
+                        if (formatted.isBlank()) null
+                        else ExtractedPage(
+                            pageNumber = pageNumberOneBased,
+                            text = formatted,
+                            widthPx = pageBitmap.width,
+                            heightPx = pageBitmap.height
+                        )
+                    } finally {
+                        pageBitmap.recycle()
+                    }
+                }
+            }
+        }.getOrNull()
+    }
+
     private suspend fun processInputImage(inputImage: InputImage): Text =
         suspendCancellableCoroutine { cont ->
             recognizer.process(inputImage)

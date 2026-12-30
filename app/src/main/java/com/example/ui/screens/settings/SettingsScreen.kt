@@ -24,6 +24,7 @@ import androidx.compose.material.icons.outlined.Add
 import androidx.compose.material.icons.outlined.Archive
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.NotificationsActive
 import androidx.compose.material.icons.outlined.Restore
 import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.outlined.VerifiedUser
@@ -69,6 +70,9 @@ import java.util.Locale
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    hasNotificationPermission: Boolean,
+    onRequestNotifications: () -> Unit,
+    onOpenProcessingHistory: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -356,6 +360,58 @@ fun SettingsScreen(
                             modifier = Modifier.testTag("settings_auto_extract_switch")
                         )
                     }
+                    Spacer(modifier = Modifier.height(12.dp))
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Background notifications",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (hasNotificationPermission) {
+                                    "Enabled for live processing progress and completion alerts."
+                                } else {
+                                    "Disabled. Processing still runs in the background without live alerts."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(12.dp))
+                        if (hasNotificationPermission) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.tertiaryContainer
+                            ) {
+                                Text(
+                                    text = "On",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        } else {
+                            FilledTonalButton(
+                                onClick = onRequestNotifications,
+                                modifier = Modifier.testTag("settings_enable_notifications_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.NotificationsActive,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Enable")
+                            }
+                        }
+                    }
                 }
             }
 
@@ -417,14 +473,14 @@ fun SettingsScreen(
                 }
             }
 
-            // Processing Queue Monitor
-            if (state.jobs.isNotEmpty()) {
-                item {
-                    val hasFailed = state.jobs.any { it.status == JobStatus.FAILED }
-                    SettingsCard(
-                        title = "Recent Processing Jobs",
-                        headerAction = if (hasFailed) {
-                            {
+            // Processing Queue Monitor (always reachable)
+            item {
+                val hasFailed = state.jobs.any { it.status == JobStatus.FAILED }
+                SettingsCard(
+                    title = "Background Processing",
+                    headerAction = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (hasFailed) {
                                 TextButton(onClick = viewModel::retryFailedJobs) {
                                     Icon(
                                         imageVector = Icons.Rounded.Refresh,
@@ -435,8 +491,22 @@ fun SettingsScreen(
                                     Text("Retry")
                                 }
                             }
-                        } else null
-                    ) {
+                            TextButton(
+                                onClick = onOpenProcessingHistory,
+                                modifier = Modifier.testTag("settings_processing_history_button")
+                            ) {
+                                Text("View history")
+                            }
+                        }
+                    }
+                ) {
+                    if (state.jobs.isEmpty()) {
+                        Text(
+                            text = "No background extraction jobs recorded yet. Android may delay or pause background work under battery restrictions.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
                         state.jobs.take(5).forEachIndexed { idx, job ->
                             Column(modifier = Modifier.padding(vertical = 4.dp)) {
                                 Row(
